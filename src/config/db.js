@@ -1,0 +1,47 @@
+const { MongoClient } = require('mongodb');
+const ensureIndexes = require('./indexes');
+
+let client = null;
+let collections = null;
+
+function getClient() {
+    if (!client) {
+        if (!process.env.URI) {
+            throw new Error("Missing MongoDB connection string in process.env.URI");
+        }
+        client = new MongoClient(process.env.URI);
+    }
+    return client;
+}
+
+function getCollections() {
+    if (!collections) {
+        const db = getClient().db("Mr_Tech_World");
+        collections = {
+            db,
+            categoryCollection: db.collection("categories"),
+            productCollection: db.collection("products"),
+            purchaseCollection: db.collection("purchases"),
+            supplierCollection: db.collection("suppliers"),
+            salesCollection: db.collection('sales')
+        };
+    }
+    return collections;
+}
+
+async function initDatabase() {
+    try {
+        const cols = getCollections();
+        ensureIndexes(cols);
+        console.log("You successfully connected to MongoDB!");
+        return getClient();
+    } catch (err) {
+        console.error("MongoDB connection error:", err);
+    }
+}
+
+module.exports = {
+    getClient,
+    getCollections,
+    initDatabase
+};

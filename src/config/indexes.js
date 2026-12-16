@@ -1,0 +1,60 @@
+function ensureIndexes({
+    categoryCollection,
+    productCollection,
+    purchaseCollection,
+    supplierCollection,
+    salesCollection
+}) {
+    // Ensure unique index on invoiceNo to guarantee mathematical non-duplication
+    salesCollection.createIndex({ invoiceNo: 1 }, { unique: true }).catch(err => console.error("Error creating sales invoice index:", err));
+
+    salesCollection.createIndex({ createdAt: -1 }).catch(() => { });
+    salesCollection.createIndex({ paymentStatus: 1 }).catch(() => { });
+    salesCollection.createIndex({ paymentMethod: 1 }).catch(() => { });
+    salesCollection.createIndex({ totalPayable: 1 }).catch(() => { });
+    salesCollection.createIndex({ priceType: 1 }).catch(() => { });
+
+    // Category & Product indexes for fast relational lookup and sort
+    productCollection.createIndex({ status: 1 }).catch(() => { });
+    productCollection.createIndex({ status: 1, category: 1 }).catch(() => { });
+    productCollection.createIndex({ category: 1 }).catch(() => { });
+    productCollection.createIndex({ createdAt: -1 }).catch(() => { });
+    productCollection.createIndex({ name: 1 }).catch(() => { });
+    productCollection.createIndex({ brand: 1 }).catch(() => { });
+    productCollection.createIndex({ "variants.barcode": 1 }).catch(() => { });
+    // Ensure unique index on variantId to guarantee mathematical non-duplication across catalog
+    productCollection.createIndex({ "variants.variantId": 1 }, { unique: true, sparse: true }).catch(err => {
+        if (err && err.codeName === 'IndexOptionsConflict') {
+            productCollection.dropIndex("variants.variantId_1").then(() => {
+                productCollection.createIndex({ "variants.variantId": 1 }, { unique: true, sparse: true });
+            }).catch(() => { });
+        }
+    });
+    categoryCollection.createIndex({ createdAt: -1 }).catch(() => { });
+
+    // Supplier & Purchase indexes for fast relational lookup, purchase linking, and sort
+    supplierCollection.createIndex({ createdAt: -1 }).catch(() => { });
+    supplierCollection.createIndex({ name: 1 }).catch(() => { });
+    purchaseCollection.createIndex({ supplierId: 1 }).catch(() => { });
+    purchaseCollection.createIndex({ createdAt: -1 }).catch(() => { });
+    purchaseCollection.createIndex({ purchaseDate: -1 }).catch(() => { });
+    purchaseCollection.createIndex({ invoiceNo: 1 }).catch(() => { });
+    purchaseCollection.createIndex({ supplierName: 1 }).catch(() => { });
+    purchaseCollection.createIndex({ productName: 1 }).catch(() => { });
+    purchaseCollection.createIndex({ productId: 1 }).catch(() => { });
+    purchaseCollection.createIndex({ totalCost: -1 }).catch(() => { });
+    purchaseCollection.createIndex({ totalQuantity: -1 }).catch(() => { });
+    purchaseCollection.createIndex({ "payments.paymentId": 1 }).catch(() => { });
+    purchaseCollection.createIndex({ isExchange: 1, createdAt: -1 }).catch(() => { });
+    purchaseCollection.createIndex({ purchaseType: 1, createdAt: -1 }).catch(() => { });
+    purchaseCollection.createIndex({ exchangeNo: 1 }).catch(() => { });
+    salesCollection.createIndex({ exchangeId: 1 }).catch(() => { });
+    salesCollection.createIndex({ exchangeNo: 1 }).catch(() => { });
+    productCollection.createIndex({ "variants.batches.supplierId": 1 }).catch(() => { });
+    productCollection.createIndex({ "variants.batches.supplierName": 1 }).catch(() => { });
+    productCollection.createIndex({ "variants.batches.supplier": 1 }).catch(() => { });
+    productCollection.createIndex({ supplierName: 1 }).catch(() => { });
+    productCollection.createIndex({ supplier: 1 }).catch(() => { });
+}
+
+module.exports = ensureIndexes;

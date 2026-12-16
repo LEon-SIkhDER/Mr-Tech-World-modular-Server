@@ -573,6 +573,12 @@ function buildExchangeEnrichmentStages({ includeFullRelations = false } = {}) {
                         0
                     ]
                 },
+                isResalePriceSet: {
+                    $and: [
+                        { $gt: ["$targetResalePrice", 0] },
+                        { $ne: ["$exchangeDetails.isResalePriceSet", false] }
+                    ]
+                },
                 optionId: {
                     $cond: [
                         {
@@ -1083,6 +1089,47 @@ const getExchanges = async (req, res) => {
     }
 };
 
+function buildExchangeTransactions(exchange) {
+    if (!exchange) return [];
+
+    const purchasePayments = Array.isArray(exchange.payments) ? exchange.payments : [];
+    const salePayments = Array.isArray(exchange.salePayments) ? exchange.salePayments : [];
+    const hasPurchaseTradeInCredit = purchasePayments.some((p) => p?.method === "Trade-In Credit");
+
+    const normalizeEntry = (entry, source) => {
+        const note = typeof entry?.note === "string" ? entry.note : "";
+        const description = typeof entry?.description === "string" ? entry.description : note;
+        const hasRemainingDue = entry?.remainingDue !== undefined && entry?.remainingDue !== null && entry?.remainingDue !== "";
+        const parsedRemainingDue = hasRemainingDue ? Number(entry.remainingDue) : null;
+
+        return {
+            paymentId: entry?.paymentId || "",
+            method: entry?.method || "",
+            amount: Number(entry?.amount) || 0,
+            date: entry?.date || null,
+            description,
+            note,
+            remainingDue: Number.isFinite(parsedRemainingDue) ? parsedRemainingDue : null,
+            source
+        };
+    };
+
+    const combined = [
+        ...purchasePayments.map((p) => normalizeEntry(p, "purchase")),
+        ...salePayments
+            .filter((p) => !(hasPurchaseTradeInCredit && p?.method === "Trade-In Credit"))
+            .map((p) => normalizeEntry(p, "sale"))
+    ].filter((tx) => tx.amount > 0);
+
+    combined.sort((a, b) => {
+        const tA = a.date ? new Date(a.date).getTime() : 0;
+        const tB = b.date ? new Date(b.date).getTime() : 0;
+        return (Number.isNaN(tA) ? 0 : tA) - (Number.isNaN(tB) ? 0 : tB);
+    });
+
+    return combined;
+}
+
 const getExchangeById = async (req, res) => {
     const { purchaseCollection, salesCollection } = getCollections();
 
@@ -1142,7 +1189,10 @@ const getExchangeById = async (req, res) => {
             return res.status(404).send({ message: "Exchange record not found" });
         }
 
-        res.send(results[0]);
+        const exchangeRecord = results[0];
+        exchangeRecord.transactions = buildExchangeTransactions(exchangeRecord);
+
+        res.send(exchangeRecord);
     } catch (err) {
         console.error("Error fetching exchange details:", err);
         res.status(500).send({ message: "Failed to fetch exchange details", error: err.message });
@@ -1240,6 +1290,12 @@ const createExchange = async (req, res) => {
             if (!preloadedStoreProduct || !Array.isArray(preloadedStoreProduct.variants)) {
                 return res.status(404).send({ success: false, message: "Target store product not found" });
             }
+            if (preloadedStoreProduct.status && preloadedStoreProduct.status !== "active") {
+                return res.status(400).send({
+                    success: false,
+                    message: `Target store product "${preloadedStoreProduct.name || "Device"}" is currently ${preloadedStoreProduct.status} and cannot be exchanged.`
+                });
+            }
 
             const tVarId = String(data.targetProduct.variantId || "").trim();
             const tBarcode = String(data.targetProduct.barcode || "").trim();
@@ -1278,6 +1334,12 @@ const createExchange = async (req, res) => {
 
             const rawReqImei = data.targetProduct.selectedImei || (Array.isArray(data.targetProduct.imeis) ? data.targetProduct.imeis[0] : null);
             requestedImei1 = getImeiVal(rawReqImei);
+            if (data.imei1 && requestedImei1 && String(data.imei1).trim().toLowerCase() === requestedImei1.toLowerCase()) {
+                return res.status(400).send({
+                    success: false,
+                    message: "Customer trade-in IMEI cannot be the same as the outbound store device IMEI."
+                });
+            }
             if (requestedImei1 && Array.isArray(targetVariant.imeis) && targetVariant.imeis.length > 0) {
                 const foundImei = targetVariant.imeis.find((im) => getImeiVal(im) === requestedImei1);
                 if (!foundImei) {
@@ -1294,11 +1356,13 @@ const createExchange = async (req, res) => {
 
         // 3. Register Incoming Phone into productCollection (So it can be resold or repaired)
         const tradeInVariantId = await generateVariantId();
-        const tradeInValue = Number(data.tradeInValue) || 0;
-        const targetResalePrice = Number(data.targetResalePrice) || tradeInValue;
-        const repairCost = Number(data.repairCost) || 0;
+        const tradeInValue = Math.max(0, Number(data.tradeInValue) || 0);
+        const repairCost = Math.max(0, Number(data.repairCost) || 0);
         const totalInvestment = tradeInValue + repairCost;
         const isPendingRepair = Boolean(data.isPendingRepair);
+        const rawTargetResale = Math.max(0, Number(data.targetResalePrice) || 0);
+        const isResalePriceSet = rawTargetResale > 0;
+        const targetResalePrice = rawTargetResale > 0 ? rawTargetResale : (isPendingRepair ? 0 : tradeInValue);
 
         const inboundBatch = {
             batchId: new ObjectId().toString(),
@@ -1464,6 +1528,7 @@ const createExchange = async (req, res) => {
                 deviceIssuesDetails: data.deviceIssuesDetails || "",
                 repairCost: repairCost,
                 isPendingRepair: isPendingRepair,
+                isResalePriceSet: isResalePriceSet,
                 phonePhotos: data.phonePhotos || [],
                 targetProduct: data.targetProduct || null,
                 settlementSummary: data.settlementSummary || null
@@ -1692,8 +1757,533 @@ const createExchange = async (req, res) => {
     }
 };
 
+// Helper: Generate Payment ID for settlement updates
+function generateExchangePaymentId() {
+    const chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    let code = '';
+    for (let i = 0; i < 5; i++) {
+        code += chars[crypto.randomInt(0, chars.length)];
+    }
+    return `PAY-${code}`;
+}
+
+const updateExchange = async (req, res) => {
+    const { purchaseCollection, productCollection, salesCollection } = getCollections();
+
+    try {
+        const { id } = req.params;
+        const trimmedId = String(id || "").trim();
+        if (!trimmedId) {
+            return res.status(400).send({ success: false, message: "Exchange identifier is required" });
+        }
+
+        const orIdMatch = [{ exchangeNo: trimmedId }, { invoiceNo: trimmedId }];
+        if (ObjectId.isValid(trimmedId)) {
+            orIdMatch.push({ _id: new ObjectId(trimmedId) });
+        }
+
+        const existingExchange = await purchaseCollection.findOne({
+            $and: [baseExchangeMatch, { $or: orIdMatch }]
+        });
+
+        if (!existingExchange) {
+            return res.status(404).send({ success: false, message: "Exchange record not found" });
+        }
+
+        const data = req.body || {};
+        const now = new Date();
+
+        // Lookup linked inbound product and linked outbound sale
+        const inboundProductId = existingExchange.productId && ObjectId.isValid(existingExchange.productId)
+            ? new ObjectId(existingExchange.productId)
+            : null;
+        const inboundProduct = inboundProductId
+            ? await productCollection.findOne({ _id: inboundProductId })
+            : null;
+
+        const linkedSale = await salesCollection.findOne({
+            $or: [
+                { exchangeId: existingExchange._id },
+                { exchangeId: existingExchange._id.toString() },
+                ...(existingExchange.exchangeNo ? [{ exchangeNo: existingExchange.exchangeNo }] : [])
+            ]
+        });
+
+        // 1. Resolve Customer KYC updates
+        const nextCustomerName = data.sellerName !== undefined
+            ? String(data.sellerName || "").trim() || "Walk-In Customer"
+            : (existingExchange.supplier?.name || existingExchange.supplierName || "Walk-In Customer");
+        const nextCustomerPhone = data.sellerNumber !== undefined
+            ? String(data.sellerNumber || "").trim()
+            : (existingExchange.supplier?.phone || "");
+        const nextCustomerNid = data.sellerNid !== undefined
+            ? String(data.sellerNid || "").trim()
+            : (existingExchange.supplier?.nid || "");
+        const nextCustomerAddress = data.sellerAddress !== undefined
+            ? String(data.sellerAddress || "").trim()
+            : (existingExchange.supplier?.address || "");
+
+        // 2. Resolve Inbound Device & Pricing updates
+        const nextProductName = data.productName !== undefined
+            ? String(data.productName || "").trim()
+            : existingExchange.productName;
+        if (!nextProductName) {
+            return res.status(400).send({ success: false, message: "Customer device name cannot be empty" });
+        }
+
+        const nextBrand = data.brand !== undefined ? String(data.brand || "").trim() : (inboundProduct?.brand || "");
+        const nextModel = data.model !== undefined ? String(data.model || "").trim() : (inboundProduct?.model || "");
+        const firstExVariant = Array.isArray(existingExchange.variants) ? existingExchange.variants[0] : null;
+        const firstProdVariant = Array.isArray(inboundProduct?.variants) ? inboundProduct.variants[0] : null;
+        const nextVariantTitle = data.variant !== undefined
+            ? (String(data.variant || "").trim() || "Standard")
+            : (firstExVariant?.title || firstProdVariant?.title || "Standard");
+
+        const existingDetails = existingExchange.exchangeDetails || {};
+        const nextPhysicalGrade = data.physicalGrade !== undefined
+            ? String(data.physicalGrade || "good").trim().toLowerCase()
+            : (existingDetails.physicalGrade || "good");
+        const nextBatteryHealth = data.batteryHealth !== undefined
+            ? (data.batteryHealth === null || data.batteryHealth === "" ? null : Number(data.batteryHealth))
+            : (existingDetails.batteryHealth ?? null);
+        const nextUsedTime = data.usedTime !== undefined
+            ? String(data.usedTime || "").trim()
+            : (existingDetails.usedTime || "");
+        const nextHasDeviceIssues = data.hasDeviceIssues !== undefined
+            ? Boolean(data.hasDeviceIssues)
+            : Boolean(existingDetails.hasDeviceIssues);
+        const nextDeviceIssuesDetails = data.deviceIssuesDetails !== undefined
+            ? String(data.deviceIssuesDetails || "").trim()
+            : (existingDetails.deviceIssuesDetails || "");
+        const nextHasRepairHistory = data.hasRepairHistory !== undefined
+            ? Boolean(data.hasRepairHistory)
+            : Boolean(existingDetails.hasRepairHistory);
+        const nextRepairHistoryDetails = data.repairHistoryDetails !== undefined
+            ? String(data.repairHistoryDetails || "").trim()
+            : (existingDetails.repairHistoryDetails || "");
+        const nextAccessories = data.accessories !== undefined
+            ? {
+                box: Boolean(data.accessories?.box),
+                charger: Boolean(data.accessories?.charger),
+                memo: Boolean(data.accessories?.memo)
+            }
+            : (existingDetails.accessories || { box: false, charger: false, memo: false });
+
+        const tradeInValue = Number(existingExchange.subtotal ?? firstExVariant?.purchasePrice ?? 0);
+        const nextRepairCost = data.repairCost !== undefined
+            ? Math.max(0, Number(data.repairCost) || 0)
+            : Math.max(0, Number(existingExchange.extraCost ?? existingDetails.repairCost ?? 0));
+        const nextTotalInvestment = tradeInValue + nextRepairCost;
+
+        const currentResalePrice = Number(firstProdVariant?.mrp ?? firstExVariant?.mrp ?? firstExVariant?.retailPrice ?? 0);
+        const nextTargetResalePrice = data.targetResalePrice !== undefined
+            ? Math.max(0, Number(data.targetResalePrice) || 0)
+            : currentResalePrice;
+        const nextIsResalePriceSet = nextTargetResalePrice > 0
+            ? true
+            : Boolean(existingDetails.isResalePriceSet && nextTargetResalePrice > 0);
+
+        // 3. Validate & resolve Device Lifecycle Status
+        const currentProdStock = inboundProduct
+            ? (Array.isArray(inboundProduct.variants) && inboundProduct.variants.length > 0
+                ? inboundProduct.variants.reduce((sum, v) => sum + (Number(v.quantity) || 0), 0)
+                : (Number(inboundProduct.quantity) || 0))
+            : 0;
+        const isDeviceSoldOrRemoved = !inboundProduct || inboundProduct.status === "sold" || currentProdStock <= 0;
+
+        let nextDeviceStatus = inboundProduct?.status || (existingDetails.isPendingRepair ? "pending_repair" : "active");
+        if (data.deviceStatus !== undefined) {
+            const requestedStatus = String(data.deviceStatus || "").trim().toLowerCase();
+            const allowedStatuses = ["active", "pending_repair", "deactive"];
+            if (!allowedStatuses.includes(requestedStatus)) {
+                return res.status(400).send({
+                    success: false,
+                    message: "Invalid device status. Allowed: active, pending_repair, deactive"
+                });
+            }
+            if (isDeviceSoldOrRemoved) {
+                return res.status(400).send({
+                    success: false,
+                    message: "Cannot change status because the trade-in device has already been resold or removed."
+                });
+            }
+            if (requestedStatus === "active" && nextTargetResalePrice <= 0) {
+                return res.status(400).send({
+                    success: false,
+                    message: "Please set a valid Target Resale Price (> 0) before marking this device Active."
+                });
+            }
+            nextDeviceStatus = requestedStatus;
+        }
+        const nextIsPendingRepair = nextDeviceStatus === "pending_repair";
+
+        // 4. Handle Due Settlement (if settleDueAmount > 0)
+        const rawSettleAmount = data.settleDueAmount ?? data.settlementAmount ?? data.amount;
+        const settleDueAmount = Math.max(0, Number(rawSettleAmount) || 0);
+        const settlePaymentMethod = String(data.settlePaymentMethod || data.paymentMethod || "Cash").trim() || "Cash";
+        const settleNote = typeof data.settleNote === "string" ? data.settleNote.trim() : "";
+        const purchaseUpdateFields = {};
+        let settledEntry = null;
+
+        if (settleDueAmount > 0) {
+            const saleDue = Number(linkedSale?.dueAmount) || 0;
+            const purchaseDue = Number(existingExchange.dueAmount) || 0;
+
+            if (saleDue > 0 && linkedSale) {
+                const payAmt = Math.min(settleDueAmount, saleDue);
+                const newSaleDue = Math.max(0, saleDue - payAmt);
+                const newSalePaid = (Number(linkedSale.paidAmount) || 0) + payAmt;
+                const newCashPaid = (Number(linkedSale.cashPaid) || 0) + payAmt;
+                const newSalePayStatus = newSaleDue === 0 ? "paid" : "partial";
+                const newPaymentEntry = {
+                    paymentId: generateExchangePaymentId(),
+                    method: settlePaymentMethod,
+                    amount: payAmt,
+                    date: now,
+                    note: settleNote || "Exchange due settlement",
+                    remainingDue: newSaleDue
+                };
+
+                const saleSetPayload = {
+                    paidAmount: newSalePaid,
+                    cashPaid: newCashPaid,
+                    dueAmount: newSaleDue,
+                    paymentStatus: newSalePayStatus,
+                    updatedAt: now
+                };
+                const saleUpdateOp = Array.isArray(linkedSale.payments)
+                    ? { $set: saleSetPayload, $push: { payments: newPaymentEntry } }
+                    : { $set: { ...saleSetPayload, payments: [newPaymentEntry] } };
+
+                await salesCollection.updateOne({ _id: linkedSale._id }, saleUpdateOp);
+                settledEntry = newPaymentEntry;
+            } else if (purchaseDue > 0) {
+                const payAmt = Math.min(settleDueAmount, purchaseDue);
+                const newPurchaseDue = Math.max(0, purchaseDue - payAmt);
+                const newPurchasePaid = (Number(existingExchange.paidAmount) || 0) + payAmt;
+                const newPurchasePayStatus = newPurchaseDue === 0 ? "paid" : "partial";
+                const newPaymentEntry = {
+                    paymentId: generateExchangePaymentId(),
+                    method: settlePaymentMethod,
+                    amount: payAmt,
+                    date: now,
+                    note: settleNote || "Shop payout due settlement",
+                    remainingDue: newPurchaseDue
+                };
+
+                purchaseUpdateFields.paidAmount = newPurchasePaid;
+                purchaseUpdateFields.dueAmount = newPurchaseDue;
+                purchaseUpdateFields.paymentStatus = newPurchasePayStatus;
+                if (Array.isArray(existingExchange.payments)) {
+                    purchaseUpdateFields._pushPayment = newPaymentEntry;
+                } else {
+                    purchaseUpdateFields.payments = [newPaymentEntry];
+                }
+                settledEntry = newPaymentEntry;
+
+                if (linkedSale) {
+                    await salesCollection.updateOne(
+                        { _id: linkedSale._id },
+                        {
+                            $inc: { shopPayout: payAmt },
+                            $set: { updatedAt: now }
+                        }
+                    );
+                }
+            } else {
+                return res.status(400).send({
+                    success: false,
+                    message: "This exchange has no remaining due balance to settle."
+                });
+            }
+        }
+
+        // 5. Update purchaseCollection (exchange document)
+        const updatedPurchaseVariants = Array.isArray(existingExchange.variants)
+            ? existingExchange.variants.map((v, idx) =>
+                idx === 0
+                    ? {
+                        ...v,
+                        title: nextVariantTitle,
+                        retailPrice: nextTargetResalePrice,
+                        mrp: nextTargetResalePrice
+                    }
+                    : v
+            )
+            : existingExchange.variants;
+
+        const { _pushPayment, ...restPurchaseFields } = purchaseUpdateFields;
+        const purchaseSetPayload = {
+            ...restPurchaseFields,
+            supplierName: nextCustomerName,
+            "supplier.name": nextCustomerName,
+            "supplier.phone": nextCustomerPhone,
+            "supplier.nid": nextCustomerNid,
+            "supplier.address": nextCustomerAddress,
+            productName: nextProductName,
+            variants: updatedPurchaseVariants,
+            extraCost: nextRepairCost,
+            totalCost: nextTotalInvestment,
+            "exchangeDetails.physicalGrade": nextPhysicalGrade,
+            "exchangeDetails.batteryHealth": nextBatteryHealth,
+            "exchangeDetails.usedTime": nextUsedTime,
+            "exchangeDetails.hasDeviceIssues": nextHasDeviceIssues,
+            "exchangeDetails.deviceIssuesDetails": nextHasDeviceIssues ? nextDeviceIssuesDetails : "",
+            "exchangeDetails.hasRepairHistory": nextHasRepairHistory,
+            "exchangeDetails.repairHistoryDetails": nextHasRepairHistory ? nextRepairHistoryDetails : "",
+            "exchangeDetails.accessories": nextAccessories,
+            "exchangeDetails.repairCost": nextRepairCost,
+            "exchangeDetails.isPendingRepair": nextIsPendingRepair,
+            "exchangeDetails.isResalePriceSet": nextIsResalePriceSet,
+            updatedAt: now
+        };
+
+        const purchaseUpdateOp = { $set: purchaseSetPayload };
+        if (_pushPayment) {
+            purchaseUpdateOp.$push = { payments: _pushPayment };
+        }
+        await purchaseCollection.updateOne({ _id: existingExchange._id }, purchaseUpdateOp);
+
+        // 6. Sync inbound product in productCollection
+        if (inboundProduct) {
+            const updatedProdVariants = Array.isArray(inboundProduct.variants)
+                ? inboundProduct.variants.map((v, idx) => {
+                    if (idx !== 0) return v;
+                    const updatedBatches = Array.isArray(v.batches)
+                        ? v.batches.map((b, bIdx) => (bIdx === 0 ? { ...b, supplierName: nextCustomerName } : b))
+                        : v.batches;
+                    return {
+                        ...v,
+                        title: nextVariantTitle,
+                        retailPrice: nextTargetResalePrice,
+                        mrp: nextTargetResalePrice,
+                        batteryHealth: nextBatteryHealth,
+                        physicalGrade: nextPhysicalGrade,
+                        batches: updatedBatches,
+                        updatedAt: now
+                    };
+                })
+                : inboundProduct.variants;
+
+            await productCollection.updateOne(
+                { _id: inboundProduct._id },
+                {
+                    $set: {
+                        name: nextProductName,
+                        brand: nextBrand,
+                        model: nextModel,
+                        status: isDeviceSoldOrRemoved ? inboundProduct.status : nextDeviceStatus,
+                        variants: updatedProdVariants,
+                        updatedAt: now
+                    }
+                }
+            );
+        }
+
+        // 7. Sync customer KYC & trade-in info on linked outbound sale (if any)
+        if (linkedSale) {
+            await salesCollection.updateOne(
+                { _id: linkedSale._id },
+                {
+                    $set: {
+                        "customer.name": nextCustomerName,
+                        "customer.phone": nextCustomerPhone,
+                        "customer.nid": nextCustomerNid,
+                        "customer.address": nextCustomerAddress,
+                        "tradeInDevice.productName": nextProductName,
+                        "tradeInDevice.variantTitle": nextVariantTitle,
+                        updatedAt: now
+                    }
+                }
+            );
+        }
+
+        res.send({
+            success: true,
+            message: "Exchange updated successfully",
+            exchangeId: existingExchange._id,
+            deviceStatus: isDeviceSoldOrRemoved ? inboundProduct?.status || "removed" : nextDeviceStatus,
+            ...(settledEntry ? { settlement: settledEntry } : {})
+        });
+    } catch (err) {
+        console.error("Error updating exchange:", err);
+        res.status(500).send({ success: false, message: "Failed to update exchange", error: err.message });
+    }
+};
+
+const deleteExchange = async (req, res) => {
+    const { purchaseCollection, productCollection, salesCollection } = getCollections();
+
+    try {
+        const { id } = req.params;
+        const trimmedId = String(id || "").trim();
+        if (!trimmedId) {
+            return res.status(400).send({ success: false, message: "Exchange identifier is required" });
+        }
+
+        const orIdMatch = [{ exchangeNo: trimmedId }, { invoiceNo: trimmedId }];
+        if (ObjectId.isValid(trimmedId)) {
+            orIdMatch.push({ _id: new ObjectId(trimmedId) });
+        }
+
+        const existingExchange = await purchaseCollection.findOne({
+            $and: [baseExchangeMatch, { $or: orIdMatch }]
+        });
+
+        if (!existingExchange) {
+            return res.status(404).send({ success: false, message: "Exchange record not found" });
+        }
+
+        const now = new Date();
+        const inboundProductId = existingExchange.productId && ObjectId.isValid(existingExchange.productId)
+            ? new ObjectId(existingExchange.productId)
+            : null;
+
+        // 1. Block deletion if the inbound trade-in phone was already resold in another sale
+        if (inboundProductId) {
+            const resaleDoc = await salesCollection.findOne(
+                {
+                    $or: [
+                        { "items.productId": inboundProductId },
+                        { "items.productId": inboundProductId.toString() }
+                    ]
+                },
+                { projection: { invoiceNo: 1 } }
+            );
+            if (resaleDoc) {
+                return res.status(400).send({
+                    success: false,
+                    message: `Cannot delete exchange because the trade-in device has already been sold (Sale #${resaleDoc.invoiceNo || resaleDoc._id}).`
+                });
+            }
+
+            const inboundProd = await productCollection.findOne({ _id: inboundProductId });
+            if (inboundProd && inboundProd.status === "sold") {
+                return res.status(400).send({
+                    success: false,
+                    message: "Cannot delete exchange because the trade-in device is marked as sold."
+                });
+            }
+        }
+
+        // 2. Check linked outbound sale (Options 1, 2, 3) & restore store product stock
+        const linkedSale = await salesCollection.findOne({
+            $or: [
+                { exchangeId: existingExchange._id },
+                { exchangeId: existingExchange._id.toString() },
+                ...(existingExchange.exchangeNo ? [{ exchangeNo: existingExchange.exchangeNo }] : [])
+            ]
+        });
+
+        if (linkedSale) {
+            if (linkedSale.returnStatus && linkedSale.returnStatus !== "none") {
+                return res.status(400).send({
+                    success: false,
+                    message: "Cannot delete exchange because its linked outbound sale already has a processed return."
+                });
+            }
+
+            const getImeiVal = (im) => (typeof im === "object" && im !== null ? String(im.imei1 || "").trim() : String(im || "").trim());
+            const soldItems = Array.isArray(linkedSale.items) ? linkedSale.items : [];
+
+            for (const soldItem of soldItems) {
+                if (!soldItem.productId || !ObjectId.isValid(soldItem.productId)) continue;
+                const storeProdId = new ObjectId(soldItem.productId);
+                const storeProd = await productCollection.findOne({ _id: storeProdId });
+                if (!storeProd || !Array.isArray(storeProd.variants)) continue;
+
+                const restoreQty = Math.max(1, Number(soldItem.quantity) || 1);
+                const soldImeis = Array.isArray(soldItem.imeis) ? soldItem.imeis.filter(Boolean) : [];
+                const tVarId = String(soldItem.variantId || "").trim();
+                const tBarcode = String(soldItem.barcode || "").trim();
+                const tVarTitle = String(soldItem.variantTitle || "").trim();
+
+                let matchedIdx = storeProd.variants.findIndex((v) => tVarId && String(v.variantId || "").trim() === tVarId);
+                if (matchedIdx === -1 && tBarcode) {
+                    matchedIdx = storeProd.variants.findIndex((v) => String(v.barcode || "").trim() === tBarcode);
+                }
+                if (matchedIdx === -1 && tVarTitle) {
+                    matchedIdx = storeProd.variants.findIndex((v) => String(v.title || "").trim() === tVarTitle);
+                }
+                if (matchedIdx === -1 && storeProd.variants.length === 1) {
+                    matchedIdx = 0;
+                }
+
+                if (matchedIdx !== -1) {
+                    const updatedVariants = storeProd.variants.map((v, vIdx) => {
+                        if (vIdx !== matchedIdx) return v;
+
+                        const existingImeis = Array.isArray(v.imeis) ? [...v.imeis] : [];
+                        for (const sIm of soldImeis) {
+                            const sVal = getImeiVal(sIm);
+                            if (sVal && !existingImeis.some((im) => getImeiVal(im) === sVal)) {
+                                existingImeis.push(sIm);
+                            }
+                        }
+
+                        let updatedBatches = Array.isArray(v.batches) ? [...v.batches] : [];
+                        if (updatedBatches.length > 0) {
+                            const targetBatchIdx = updatedBatches.findIndex(
+                                (b) => Number(b.remainingQuantity || 0) < Number(b.receivedQuantity || 0)
+                            );
+                            const bIdx = targetBatchIdx !== -1 ? targetBatchIdx : 0;
+                            const targetBatch = updatedBatches[bIdx];
+                            const batchImeis = Array.isArray(targetBatch.imeis) ? [...targetBatch.imeis] : [];
+                            for (const sIm of soldImeis) {
+                                const sVal = getImeiVal(sIm);
+                                if (sVal && !batchImeis.some((im) => getImeiVal(im) === sVal)) {
+                                    batchImeis.push(sIm);
+                                }
+                            }
+                            updatedBatches[bIdx] = {
+                                ...targetBatch,
+                                remainingQuantity: (Number(targetBatch.remainingQuantity) || 0) + restoreQty,
+                                imeis: batchImeis
+                            };
+                        }
+
+                        return {
+                            ...v,
+                            quantity: (Number(v.quantity) || 0) + restoreQty,
+                            imeis: existingImeis,
+                            batches: updatedBatches,
+                            updatedAt: now
+                        };
+                    });
+
+                    const totalStock = updatedVariants.reduce((sum, v) => sum + (Number(v.quantity) || 0), 0);
+                    await productCollection.updateOne(
+                        { _id: storeProdId },
+                        { $set: { variants: updatedVariants, quantity: totalStock, updatedAt: now } }
+                    );
+                }
+            }
+
+            await salesCollection.deleteOne({ _id: linkedSale._id });
+        }
+
+        // 3. Delete the inbound trade-in product created by this exchange
+        if (inboundProductId) {
+            await productCollection.deleteOne({ _id: inboundProductId, isExchange: true });
+        }
+
+        // 4. Delete the exchange record from purchaseCollection
+        await purchaseCollection.deleteOne({ _id: existingExchange._id });
+
+        res.send({
+            success: true,
+            message: "Exchange record deleted and inventory restored successfully."
+        });
+    } catch (err) {
+        console.error("Error deleting exchange:", err);
+        res.status(500).send({ success: false, message: "Failed to delete exchange record", error: err.message });
+    }
+};
+
 module.exports = {
     getExchanges,
     getExchangeById,
-    createExchange
+    createExchange,
+    updateExchange,
+    deleteExchange
 };

@@ -371,21 +371,40 @@ const getPosProducts = async (req, res) => {
 
     try {
         const { search, category, limit, skip } = req.query;
-        let query = { status: "active" };
-        if (search) {
-            query.name = { $regex: search, $options: 'i' };
+        const andConditions = [{ status: "active" }];
+
+        if (search && String(search).trim()) {
+            const cleanSearch = String(search).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const searchRegex = new RegExp(cleanSearch, 'i');
+            andConditions.push({
+                $or: [
+                    { name: searchRegex },
+                    { "variants.imeis.imei1": searchRegex },
+                    { "variants.imeis.imei2": searchRegex },
+                    { "variants.imeis.imei": searchRegex },
+                    { "variants.imeis": searchRegex },
+                    { "imeis.imei1": searchRegex },
+                    { "imeis.imei2": searchRegex },
+                    { "imeis": searchRegex }
+                ]
+            });
         }
-        if (category && category !== 'all' && category.trim()) {
-            const trimmedCat = category.trim();
+
+        if (category && category !== 'all' && String(category).trim()) {
+            const trimmedCat = String(category).trim();
             if (ObjectId.isValid(trimmedCat)) {
-                query.$or = [
-                    { category: trimmedCat },
-                    { category: new ObjectId(trimmedCat) }
-                ];
+                andConditions.push({
+                    $or: [
+                        { category: trimmedCat },
+                        { category: new ObjectId(trimmedCat) }
+                    ]
+                });
             } else {
-                query.category = trimmedCat;
+                andConditions.push({ category: trimmedCat });
             }
         }
+
+        const query = andConditions.length === 1 ? andConditions[0] : { $and: andConditions };
 
         const skipNum = Number(skip) || 0;
         const limitNum = Number(limit) || 12;
@@ -1167,7 +1186,7 @@ const createProduct = async (req, res) => {
 };
 
 const updateProductStatus = async (req, res) => {
-    const { productCollection } = getCollections();
+    const { productCollection, purchaseCollection } = getCollections();
 
     try {
         const { id } = req.params;
@@ -1179,13 +1198,43 @@ const updateProductStatus = async (req, res) => {
             return res.status(400).send({ message: "Valid status string is required" });
         }
         const normalizedStatus = status.trim().toLowerCase();
-        const result = await productCollection.updateOne(
-            { _id: new ObjectId(id) },
-            { $set: { status: normalizedStatus, updatedAt: new Date() } }
-        );
-        if (result.matchedCount === 0) {
+        const productObjectId = new ObjectId(id);
+
+        const existingProduct = await productCollection.findOne({ _id: productObjectId });
+        if (!existingProduct) {
             return res.status(404).send({ message: "Product not found" });
         }
+
+        if (normalizedStatus === "active" && existingProduct.isExchange) {
+            const firstVariant = Array.isArray(existingProduct.variants) ? existingProduct.variants[0] : null;
+            const resalePrice = Number(firstVariant?.mrp) || Number(firstVariant?.retailPrice) || 0;
+            if (resalePrice <= 0) {
+                return res.status(400).send({
+                    message: "Cannot activate trade-in device without a resale price. Please set Target Resale Price in All Exchange first."
+                });
+            }
+        }
+
+        const result = await productCollection.updateOne(
+            { _id: productObjectId },
+            { $set: { status: normalizedStatus, updatedAt: new Date() } }
+        );
+
+        if (existingProduct.isExchange) {
+            await purchaseCollection.updateOne(
+                {
+                    isExchange: true,
+                    $or: [{ productId: productObjectId }, { productId: id }]
+                },
+                {
+                    $set: {
+                        "exchangeDetails.isPendingRepair": normalizedStatus === "pending_repair",
+                        updatedAt: new Date()
+                    }
+                }
+            );
+        }
+
         res.send({ success: true, matchedCount: result.matchedCount, modifiedCount: result.modifiedCount, status: normalizedStatus });
     } catch (err) {
         console.error("Error updating product status:", err);

@@ -2,7 +2,7 @@ const { ObjectId } = require('mongodb');
 const { getCollections } = require('../../config/db');
 
 const getOverview = async (req, res) => {
-    const { categoryCollection, productCollection, supplierCollection, salesCollection } = getCollections();
+    const { categoryCollection, productCollection, supplierCollection, salesCollection, purchaseCollection } = getCollections();
 
     try {
         const { date, days, timeZone: requestedTimeZone } = req.query;
@@ -33,6 +33,7 @@ const getOverview = async (req, res) => {
         const daysCount = Math.max(1, Math.min(90, parseInt(days, 10) || 7));
         const startTrendObj = new Date(Date.UTC(tY, tM - 1, tD - daysCount + 1, 12, 0, 0));
         const startTrendStr = startTrendObj.toLocaleDateString('en-CA', { timeZone });
+        const profitWindowStart = startTrendStr < yesterdayStr ? startTrendStr : yesterdayStr;
 
         // 2. High-Performance Parallel MongoDB Aggregations
         const [salesAggResult, productAggResult, categoryCount, supplierCount] = await Promise.all([
@@ -228,6 +229,21 @@ const getOverview = async (req, res) => {
                                     totalOrders: { $sum: 1 }
                                 }
                             }
+                        ],
+                        profitSales: [
+                            { $match: { dateStr: { $gte: profitWindowStart, $lte: todayStr } } },
+                            {
+                                $project: {
+                                    _id: 0,
+                                    dateStr: 1,
+                                    totalPayable: { $ifNull: ['$totalPayable', 0] },
+                                    deliveryFee: { $ifNull: ['$deliveryFee', 0] },
+                                    refundAmount: { $ifNull: ['$refundAmount', 0] },
+                                    totalCost: 1,
+                                    grossProfit: 1,
+                                    items: { $ifNull: ['$items', []] }
+                                }
+                            }
                         ]
                     }
                 }
@@ -416,19 +432,158 @@ const getOverview = async (req, res) => {
         const calcPercentageChange = (current, previous) => {
             if (!previous || previous === 0) {
                 if (!current || current === 0) return { change: 0, direction: 'flat', formatted: '0%', raw: 0 };
+                if (current < 0) return { change: 100, direction: 'down', formatted: '-100%', raw: -100 };
                 return { change: 100, direction: 'up', formatted: '+100%', raw: 100 };
             }
-            const diff = ((current - previous) / previous) * 100;
+            const diff = ((current - previous) / Math.abs(previous)) * 100;
             const rounded = Math.round(diff * 10) / 10;
             const direction = rounded > 0 ? 'up' : rounded < 0 ? 'down' : 'flat';
             const formatted = (rounded > 0 ? '+' : '') + rounded + '%';
             return { change: Math.abs(rounded), direction, formatted, raw: rounded };
         };
 
+        // 3b. Calculate Realized Profit (uses saved item costPrice with batch purchasePrice fallback for historical sales)
+        const profitSales = sFacet.profitSales || [];
+        const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
+        const hasSavedUnitCost = (it) =>
+            it && it.costPrice !== undefined && it.costPrice !== null && Number.isFinite(Number(it.costPrice));
+        const hasSavedTotalCost = (it) =>
+            it && it.totalCost !== undefined && it.totalCost !== null && Number.isFinite(Number(it.totalCost));
+
+        const missingProdIds = [
+            ...new Set(
+                profitSales
+                    .flatMap((s) => (Array.isArray(s.items) ? s.items : []))
+                    .filter((it) => it && !hasSavedUnitCost(it) && !hasSavedTotalCost(it) && it.productId && ObjectId.isValid(it.productId))
+                    .map((it) => it.productId.toString())
+            )
+        ].map((id) => new ObjectId(id));
+
+        const fallbackProductMap = new Map();
+        const fallbackExchangeRepairMap = new Map();
+
+        if (missingProdIds.length > 0) {
+            const missingProds = await productCollection
+                .find(
+                    { _id: { $in: missingProdIds } },
+                    { projection: { variants: 1, isExchange: 1, exchangeNo: 1 } }
+                )
+                .toArray();
+            for (const p of missingProds) {
+                fallbackProductMap.set(p._id.toString(), p);
+            }
+
+            const exNos = [
+                ...new Set(
+                    missingProds
+                        .filter((p) => p.isExchange && p.exchangeNo)
+                        .map((p) => p.exchangeNo)
+                )
+            ];
+            if (exNos.length > 0) {
+                const exPurchases = await purchaseCollection
+                    .find(
+                        { exchangeNo: { $in: exNos } },
+                        { projection: { exchangeNo: 1, extraCost: 1 } }
+                    )
+                    .toArray();
+                for (const ep of exPurchases) {
+                    if (ep?.exchangeNo) {
+                        fallbackExchangeRepairMap.set(ep.exchangeNo, Number(ep.extraCost) || 0);
+                    }
+                }
+            }
+        }
+
+        const getImeiStr = (im) =>
+            typeof im === 'object' && im !== null ? String(im.imei1 || im.imei || '').trim().toLowerCase() : String(im || '').trim().toLowerCase();
+
+        const resolveItemCost = (item) => {
+            const origQty = Math.max(1, Number(item?.quantity) || 1);
+            const returnedQty = Math.max(0, Number(item?.returnedQuantity) || 0);
+            const effectiveQty = Math.max(0, origQty - returnedQty);
+            if (effectiveQty === 0) return 0;
+
+            if (hasSavedUnitCost(item)) {
+                return Number(item.costPrice) * effectiveQty;
+            }
+            if (hasSavedTotalCost(item)) {
+                return (Number(item.totalCost) / origQty) * effectiveQty;
+            }
+
+            if (!item?.productId) return 0;
+            const prod = fallbackProductMap.get(item.productId.toString());
+            if (!prod || !Array.isArray(prod.variants) || prod.variants.length === 0) return 0;
+
+            const sVarId = String(item.variantId || '').trim();
+            const sBarcode = String(item.barcode || '').trim().toLowerCase();
+            const sTitle = String(item.variantTitle || '').trim().toLowerCase();
+
+            const matchedVariant =
+                prod.variants.find((v) => sVarId && String(v.variantId || '').trim() === sVarId) ||
+                prod.variants.find((v) => sBarcode && String(v.barcode || '').trim().toLowerCase() === sBarcode) ||
+                prod.variants.find((v) => sTitle && String(v.title || '').trim().toLowerCase() === sTitle) ||
+                (prod.variants.length === 1 ? prod.variants[0] : prod.variants[0]);
+
+            const batches = Array.isArray(matchedVariant?.batches) ? matchedVariant.batches : [];
+            const itemImeis = Array.isArray(item.imeis) ? item.imeis.map(getImeiStr).filter(Boolean) : [];
+
+            let unitCost = 0;
+            if (itemImeis.length > 0 && batches.length > 0) {
+                const matchedBatch = batches.find(
+                    (b) => Array.isArray(b.imeis) && b.imeis.some((bi) => itemImeis.includes(getImeiStr(bi)))
+                );
+                if (matchedBatch && Number(matchedBatch.purchasePrice) > 0) {
+                    unitCost = Number(matchedBatch.purchasePrice);
+                }
+            }
+            if (unitCost === 0) {
+                const firstPositiveBatch = batches.find((b) => (Number(b.purchasePrice) || 0) > 0);
+                unitCost = Number(firstPositiveBatch?.purchasePrice ?? matchedVariant?.purchasePrice ?? 0) || 0;
+            }
+
+            if (prod.isExchange && prod.exchangeNo) {
+                unitCost += fallbackExchangeRepairMap.get(prod.exchangeNo) || 0;
+            }
+
+            return unitCost * effectiveQty;
+        };
+
+        let todayProfit = 0;
+        let todayCost = 0;
+        let yesterdayProfit = 0;
+        const trendProfitMap = new Map();
+
+        for (const sale of profitSales) {
+            const netRevenue = Math.max(
+                0,
+                (Number(sale.totalPayable) || 0) -
+                    (Number(sale.deliveryFee) || 0) -
+                    (Number(sale.refundAmount) || 0)
+            );
+            const items = Array.isArray(sale.items) ? sale.items : [];
+            const saleCost = items.reduce((sum, it) => sum + resolveItemCost(it), 0);
+            const saleProfit = round2(netRevenue - saleCost);
+
+            if (sale.dateStr === todayStr) {
+                todayProfit = round2(todayProfit + saleProfit);
+                todayCost = round2(todayCost + saleCost);
+            }
+            if (sale.dateStr === yesterdayStr) {
+                yesterdayProfit = round2(yesterdayProfit + saleProfit);
+            }
+            if (sale.dateStr >= startTrendStr && sale.dateStr <= todayStr) {
+                trendProfitMap.set(sale.dateStr, round2((trendProfitMap.get(sale.dateStr) || 0) + saleProfit));
+            }
+        }
+
+        const todayProfitMargin = todaySales > 0 ? Math.round((todayProfit / todaySales) * 1000) / 10 : 0;
+
         // 4. Process Tier 2: Sales Velocity Trend (complete array without missing days)
         const trendMap = new Map((sFacet.trend || []).map(t => [t._id, t]));
         const points = [];
         let trendTotalRevenue = 0;
+        let trendTotalProfit = 0;
         let trendTotalOrders = 0;
         let peakDay = { date: '', label: '', sales: 0 };
 
@@ -440,10 +595,12 @@ const getOverview = async (req, res) => {
             const match = trendMap.get(dStr);
             const sales = match ? match.sales : 0;
             const collection = match ? match.collection : 0;
+            const profit = trendProfitMap.get(dStr) || 0;
             const orders = match ? match.orders : 0;
             const units = match ? match.units : 0;
 
             trendTotalRevenue += sales;
+            trendTotalProfit = round2(trendTotalProfit + profit);
             trendTotalOrders += orders;
             if (sales >= peakDay.sales) {
                 peakDay = { date: dStr, label, sales };
@@ -455,6 +612,7 @@ const getOverview = async (req, res) => {
                 dayName,
                 sales,
                 collection,
+                profit,
                 orders,
                 units
             });
@@ -488,16 +646,23 @@ const getOverview = async (req, res) => {
         };
 
         // Prepared Sales Trend with summary sub-object
+        const trendProfitMargin = trendTotalRevenue > 0 ? Math.round((trendTotalProfit / trendTotalRevenue) * 1000) / 10 : 0;
         const salesTrendData = {
             days: daysCount,
             timeframe: `Last ${daysCount} Days`,
             totalRevenue: trendTotalRevenue,
+            totalProfit: trendTotalProfit,
             dailyAverage: Math.round(trendTotalRevenue / daysCount),
+            dailyAvgProfit: Math.round(trendTotalProfit / daysCount),
+            profitMargin: trendProfitMargin,
             totalOrders: trendTotalOrders,
             peakDay,
             summary: {
                 totalRevenue: trendTotalRevenue,
+                totalProfit: trendTotalProfit,
                 dailyAverage: Math.round(trendTotalRevenue / daysCount),
+                dailyAvgProfit: Math.round(trendTotalProfit / daysCount),
+                profitMargin: trendProfitMargin,
                 totalOrders: trendTotalOrders,
                 peakDay
             },
@@ -510,17 +675,22 @@ const getOverview = async (req, res) => {
             date: todayStr,
             todayStats: {
                 todaySales,
+                todayProfit,
+                todayCost,
+                profitMargin: todayProfitMargin,
                 todayCollection,
                 dueCollection: todayDueCollection,
                 soldUnits,
                 uniqueProductsSold,
                 yesterdaySales,
+                yesterdayProfit,
                 yesterdayCollection,
                 yesterdayDueCollection,
                 yesterdaySoldUnits,
                 yesterdayUniqueProductsSold,
                 percentageChanges: {
                     sales: calcPercentageChange(todaySales, yesterdaySales),
+                    profit: calcPercentageChange(todayProfit, yesterdayProfit),
                     collection: calcPercentageChange(todayCollection, yesterdayCollection),
                     dueCollection: calcPercentageChange(todayDueCollection, yesterdayDueCollection),
                     soldUnits: calcPercentageChange(soldUnits, yesterdaySoldUnits),

@@ -4,6 +4,7 @@ const {
     getExchangeById,
     createExchange,
     updateExchange,
+    fullUpdateExchange,
     deleteExchange
 } = require('./exchanges.controller');
 
@@ -13,6 +14,7 @@ router.get("/exchanges", getExchanges);
 router.get("/exchanges/:id", getExchangeById);
 router.post("/exchange", createExchange);
 router.patch("/exchanges/:id", updateExchange);
+router.put("/exchanges/:id/full", fullUpdateExchange);
 router.delete("/exchange/:id", deleteExchange);
 router.delete("/exchanges/:id", deleteExchange);
 

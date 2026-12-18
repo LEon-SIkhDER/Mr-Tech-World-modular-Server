@@ -259,7 +259,7 @@ const getAllSales = async (req, res) => {
 };
 
 const createSale = async (req, res) => {
-    const { productCollection, salesCollection } = getCollections();
+    const { productCollection, salesCollection, purchaseCollection } = getCollections();
 
     try {
         const saleData = req.body;
@@ -392,11 +392,33 @@ const createSale = async (req, res) => {
             const fetchedProducts = await productCollection
                 .find(
                     { _id: { $in: uniqueProductIds } },
-                    { projection: { variants: 1, hasImei: 1, status: 1, name: 1 } }
+                    { projection: { variants: 1, hasImei: 1, status: 1, name: 1, isExchange: 1, exchangeNo: 1 } }
                 )
                 .toArray();
 
             const productMap = new Map(fetchedProducts.map((p) => [p._id.toString(), p]));
+
+            const exchangeNos = [
+                ...new Set(
+                    fetchedProducts
+                        .filter((p) => p.isExchange && p.exchangeNo)
+                        .map((p) => p.exchangeNo)
+                )
+            ];
+            const exchangeRepairCostMap = new Map();
+            if (exchangeNos.length > 0) {
+                const exchangePurchases = await purchaseCollection
+                    .find(
+                        { exchangeNo: { $in: exchangeNos } },
+                        { projection: { exchangeNo: 1, extraCost: 1 } }
+                    )
+                    .toArray();
+                for (const ep of exchangePurchases) {
+                    if (ep?.exchangeNo) {
+                        exchangeRepairCostMap.set(ep.exchangeNo, Number(ep.extraCost) || 0);
+                    }
+                }
+            }
 
             for (const item of saleData.items) {
                 if (!item.productId) continue;
@@ -413,8 +435,11 @@ const createSale = async (req, res) => {
                 const product = productMap.get(soldItem.productId.toString());
                 if (!product || !Array.isArray(product.variants) || product.variants.length === 0) continue;
 
-                const soldQty = Number(soldItem.quantity) || 1;
+                const soldQty = Math.max(1, Number(soldItem.quantity) || 1);
                 const soldImeiSet = new Set(extractImeiStrings(soldItem.imeis));
+                let deductedQty = 0;
+                let deductedBatchCost = 0;
+                let fallbackUnitCost = 0;
 
                 product.variants = product.variants.map((variant) => {
                     const soldVariantId = String(soldItem.variantId || '').trim();
@@ -431,6 +456,9 @@ const createSale = async (req, res) => {
 
                     if (!isMatch) return variant;
 
+                    const firstPositiveBatch = (variant.batches || []).find((b) => (Number(b.purchasePrice) || 0) > 0);
+                    fallbackUnitCost = Number(firstPositiveBatch?.purchasePrice ?? variant.purchasePrice ?? 0) || 0;
+
                     // A. Deduct total quantity
                     const newQuantity = Math.max(0, (Number(variant.quantity) || 0) - soldQty);
 
@@ -443,6 +471,8 @@ const createSale = async (req, res) => {
 
                         const deducted = Math.min(available, qtyToDeduct);
                         qtyToDeduct -= deducted;
+                        deductedQty += deducted;
+                        deductedBatchCost += deducted * (Number(batch.purchasePrice) || 0);
                         const newRemaining = available - deducted;
 
                         let batchImeis = batch.imeis;
@@ -481,6 +511,14 @@ const createSale = async (req, res) => {
                         updatedAt: new Date()
                     };
                 });
+
+                const remainingUnbatchedQty = Math.max(0, soldQty - deductedQty);
+                let totalItemCost = deductedBatchCost + remainingUnbatchedQty * fallbackUnitCost;
+                if (product.isExchange && product.exchangeNo) {
+                    totalItemCost += (exchangeRepairCostMap.get(product.exchangeNo) || 0) * soldQty;
+                }
+                soldItem.totalCost = Math.round(totalItemCost * 100) / 100;
+                soldItem.costPrice = Math.round((totalItemCost / soldQty) * 100) / 100;
             }
 
             const bulkOperations = [];
@@ -506,6 +544,18 @@ const createSale = async (req, res) => {
         }
 
         // 3. Save sale invoice record in salesCollection
+        const saleTotalCost = Math.round(
+            saleData.items.reduce((sum, it) => sum + (Number(it.totalCost) || 0), 0) * 100
+        ) / 100;
+        const netSaleRevenue = Math.max(
+            0,
+            (Number(saleData.totalPayable) || 0) -
+                (Number(saleData.deliveryFee) || 0) -
+                (Number(saleData.refundAmount) || 0)
+        );
+        saleData.totalCost = saleTotalCost;
+        saleData.grossProfit = Math.round((netSaleRevenue - saleTotalCost) * 100) / 100;
+
         let result;
         try {
             result = await salesCollection.insertOne(saleData);

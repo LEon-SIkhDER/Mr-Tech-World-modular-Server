@@ -801,9 +801,802 @@ const createPurchase = async (req, res) => {
     }
 };
 
+const updatePurchase = async (req, res) => {
+    const { productCollection, purchaseCollection } = getCollections();
+
+    try {
+        const { id } = req.params;
+        if (!ObjectId.isValid(id)) {
+            return res.status(400).send({ message: "Invalid purchase ID format" });
+        }
+
+        const existingPurchase = await purchaseCollection.findOne({ _id: new ObjectId(id) });
+        if (!existingPurchase) {
+            return res.status(404).send({ message: "Purchase record not found" });
+        }
+
+        if (existingPurchase.isExchange === true || existingPurchase.purchaseType === "exchange") {
+            return res.status(400).send({
+                message: "Exchange records cannot be updated via PATCH /purchases/:id. Use PATCH /exchanges/:id or PUT /exchanges/:id/full instead."
+            });
+        }
+
+        const data = req.body || {};
+        if (data.isExchange === true || data.purchaseType === "exchange") {
+            return res.status(400).send({
+                message: "Cannot convert a purchase record into an exchange via PATCH /purchases/:id."
+            });
+        }
+
+        const calcTotalProductStock = (variants) =>
+            (Array.isArray(variants) ? variants : []).reduce((sum, v) => sum + (Number(v.quantity) || 0), 0);
+
+        // Helper: normalize IMEI entries to { imei1, imei2 }
+        const normalizeImeis = (list) =>
+            (Array.isArray(list) ? list : [])
+                .map((item) => {
+                    if (typeof item === "string") {
+                        const trimmed = item.trim();
+                        return trimmed ? { imei1: trimmed, imei2: "" } : null;
+                    }
+                    if (item && typeof item === "object") {
+                        const im1 = (item.imei1 || item.imei || "").trim();
+                        const im2 = (item.imei2 || "").trim();
+                        return im1 ? { imei1: im1, imei2: im2 } : null;
+                    }
+                    return null;
+                })
+                .filter(Boolean);
+
+        // Helper: rebuild deduplicated active IMEIs from batches
+        const rebuildActiveImeis = (batches) => {
+            const seen = new Set();
+            const active = [];
+            for (const b of batches) {
+                if (!Array.isArray(b.imeis)) continue;
+                for (const item of b.imeis) {
+                    let im1 = "";
+                    let im2 = "";
+                    if (typeof item === "string") {
+                        im1 = item.trim();
+                    } else if (item && typeof item === "object") {
+                        im1 = (item.imei1 || item.imei || "").trim();
+                        im2 = (item.imei2 || "").trim();
+                    }
+                    if (im1 && !seen.has(im1.toLowerCase())) {
+                        seen.add(im1.toLowerCase());
+                        active.push({ imei1: im1, imei2: im2 });
+                    }
+                }
+            }
+            return active;
+        };
+
+        // Helper: locate the batch in a product variant that belongs to the old purchase variant
+        const findMatchingBatchIndex = (batches, oldPurchase, oldVar) => {
+            if (!Array.isArray(batches) || batches.length === 0) return -1;
+
+            // 1. Direct batchId match if present on oldVar
+            if (oldVar?.batchId) {
+                const byBatchId = batches.findIndex((b) => b.batchId === oldVar.batchId);
+                if (byBatchId !== -1) return byBatchId;
+            }
+
+            const oldInvoice = (oldPurchase.invoiceNo || (oldPurchase.purchaseType === "exchange" ? oldPurchase.exchangeNo : "") || "").trim().toLowerCase();
+            const oldSupId = oldPurchase.supplierId ? oldPurchase.supplierId.toString() : "";
+            const oldSupName = (oldPurchase.supplierName || oldPurchase.supplier?.name || "").trim().toLowerCase();
+            const oldPrice = Number(oldVar?.purchasePrice) || 0;
+            const oldQty = Number(oldVar?.quantity) || 0;
+            const oldImeiSet = new Set(
+                normalizeImeis(oldVar?.imeis).map((x) => x.imei1.toLowerCase())
+            );
+
+            // 2. Match by IMEI overlap if the variant has IMEIs
+            if (oldImeiSet.size > 0) {
+                const byImei = batches.findIndex((b) => {
+                    const bImeis = normalizeImeis(b.imeis);
+                    return bImeis.some((x) => oldImeiSet.has(x.imei1.toLowerCase()));
+                });
+                if (byImei !== -1) return byImei;
+            }
+
+            // 3. Exact match on invoiceNo + supplier + price + receivedQuantity
+            const exact = batches.findIndex((b) => {
+                const bInv = (b.invoiceNo || "").trim().toLowerCase();
+                const bSupId = b.supplierId ? b.supplierId.toString() : "";
+                const bSupName = (b.supplierName || "").trim().toLowerCase();
+                const invMatch = oldInvoice ? bInv === oldInvoice : bInv === "";
+                const supMatch = (oldSupId && bSupId === oldSupId) || (oldSupName && bSupName === oldSupName) || (!oldSupId && !oldSupName);
+                return invMatch && supMatch && Number(b.purchasePrice) === oldPrice && Number(b.receivedQuantity) === oldQty;
+            });
+            if (exact !== -1) return exact;
+
+            // 4. Match on non-empty invoiceNo alone (if unique or first match)
+            if (oldInvoice) {
+                const byInv = batches.findIndex((b) => (b.invoiceNo || "").trim().toLowerCase() === oldInvoice);
+                if (byInv !== -1) return byInv;
+            }
+
+            // 5. Fallback: match by supplier + purchasePrice + receivedQuantity
+            return batches.findIndex((b) => {
+                const bSupId = b.supplierId ? b.supplierId.toString() : "";
+                const bSupName = (b.supplierName || "").trim().toLowerCase();
+                const supMatch = (oldSupId && bSupId === oldSupId) || (oldSupName && bSupName === oldSupName);
+                return supMatch && Number(b.purchasePrice) === oldPrice && Number(b.receivedQuantity) === oldQty;
+            });
+        };
+
+        // Helper: find a product variant matching a purchase variant
+        const findProductVariantIndex = (productVariants, targetVar, isSimple) => {
+            if (isSimple && productVariants.length === 1) return 0;
+            const targetVariantId = (targetVar?.variantId || "").trim();
+            const targetTitle = (targetVar?.title || "").trim().toLowerCase();
+            const targetBarcode = (targetVar?.barcode || "").trim().toLowerCase();
+
+            return productVariants.findIndex((v) => {
+                const vVariantId = (v.variantId || "").trim();
+                if (targetVariantId && vVariantId && targetVariantId === vVariantId) return true;
+                const vTitle = (v.title || "").trim().toLowerCase();
+                const vBarcode = (v.barcode || "").trim().toLowerCase();
+                if (targetTitle && vTitle && vTitle === targetTitle) return true;
+                if (targetBarcode && vBarcode && vBarcode === targetBarcode) return true;
+                return false;
+            });
+        };
+
+        // 1. Origin & Basic Fields
+        const updatedFields = {};
+
+        const purchaseType = data.purchaseType !== undefined
+            ? data.purchaseType
+            : (existingPurchase.purchaseType || (existingPurchase.isExchange ? "exchange" : "wholesale"));
+        updatedFields.purchaseType = purchaseType;
+        updatedFields.isExchange = data.isExchange !== undefined
+            ? Boolean(data.isExchange || purchaseType === "exchange")
+            : Boolean(existingPurchase.isExchange || purchaseType === "exchange");
+
+        if (data.exchangeId !== undefined) {
+            updatedFields.exchangeId = data.exchangeId && ObjectId.isValid(data.exchangeId) ? new ObjectId(data.exchangeId) : null;
+        }
+        if (data.exchangeNo !== undefined) {
+            updatedFields.exchangeNo = data.exchangeNo || null;
+        }
+
+        if (data.invoiceNo !== undefined) updatedFields.invoiceNo = typeof data.invoiceNo === "string" ? data.invoiceNo.trim() : data.invoiceNo;
+        if (data.purchaseDate !== undefined) updatedFields.purchaseDate = data.purchaseDate;
+        if (data.condition !== undefined) updatedFields.condition = data.condition;
+        if (data.warranty !== undefined) updatedFields.warranty = Number(data.warranty) || 0;
+        if (data.notes !== undefined) {
+            updatedFields.notes = typeof data.notes === "string" ? data.notes.trim() : data.notes;
+        }
+        if (data.hasImei !== undefined) updatedFields.hasImei = Boolean(data.hasImei);
+        if (data.productType !== undefined) updatedFields.productType = data.productType;
+        if (data.productName !== undefined) updatedFields.productName = data.productName;
+        if (data.variantTypes !== undefined) updatedFields.variantTypes = Array.isArray(data.variantTypes) ? data.variantTypes : [];
+        if (data.variantAttributes !== undefined) updatedFields.variantAttributes = Array.isArray(data.variantAttributes) ? data.variantAttributes : [];
+
+        // Target productId handling
+        const oldProductIdStr = existingPurchase.productId ? existingPurchase.productId.toString() : "";
+        const newProductIdRaw = data.productId !== undefined ? data.productId : existingPurchase.productId;
+        const newProductIdStr = newProductIdRaw ? newProductIdRaw.toString() : "";
+        const productChanged = Boolean(data.productId !== undefined && newProductIdStr !== oldProductIdStr);
+
+        if (data.productId !== undefined) {
+            if (newProductIdStr && !ObjectId.isValid(newProductIdStr)) {
+                return res.status(400).send({ message: "Invalid productId format" });
+            }
+            updatedFields.productId = newProductIdStr || existingPurchase.productId;
+        }
+
+        // 2. Supplier Normalization (merge with existing supplier if partially provided)
+        const existingSup = existingPurchase.supplier && typeof existingPurchase.supplier === "object"
+            ? existingPurchase.supplier
+            : {
+                supplierId: existingPurchase.supplierId || null,
+                type: purchaseType === "exchange" ? "customer" : "vendor",
+                name: existingPurchase.supplierName || (typeof existingPurchase.supplier === "string" ? existingPurchase.supplier : ""),
+                phone: "",
+                nid: "",
+                address: ""
+            };
+
+        const rawSup = data.supplier && typeof data.supplier === "object" ? data.supplier : {};
+        const supIdInput = rawSup.supplierId !== undefined
+            ? rawSup.supplierId
+            : (data.supplierId !== undefined ? data.supplierId : existingSup.supplierId);
+        const supplierId = supIdInput && ObjectId.isValid(supIdInput) ? new ObjectId(supIdInput) : null;
+        const supplierType = rawSup.type !== undefined ? rawSup.type : (existingSup.type || (purchaseType === "exchange" ? "customer" : "vendor"));
+        const supplierNameInput = rawSup.name !== undefined
+            ? rawSup.name
+            : (data.supplierName !== undefined ? data.supplierName : (typeof data.supplier === "string" ? data.supplier : existingSup.name));
+        const supplierName = (supplierNameInput || (supplierType === "customer" ? "Walk-In Customer" : "Wholesale Vendor")).trim();
+        const supplierPhone = (rawSup.phone !== undefined ? rawSup.phone : (data.supplierPhone !== undefined ? data.supplierPhone : existingSup.phone || "")).trim();
+        const supplierNid = (rawSup.nid !== undefined ? rawSup.nid : (data.supplierNid !== undefined ? data.supplierNid : existingSup.nid || "")).trim();
+        const supplierAddress = (rawSup.address !== undefined ? rawSup.address : (data.supplierAddress !== undefined ? data.supplierAddress : existingSup.address || "")).trim();
+
+        const hasSupplierUpdate =
+            data.supplier !== undefined ||
+            data.supplierId !== undefined ||
+            data.supplierName !== undefined ||
+            data.supplierPhone !== undefined ||
+            data.supplierNid !== undefined ||
+            data.supplierAddress !== undefined;
+
+        if (hasSupplierUpdate) {
+            updatedFields.supplier = {
+                supplierId,
+                type: supplierType,
+                name: supplierName,
+                phone: supplierPhone,
+                nid: supplierNid,
+                address: supplierAddress
+            };
+            updatedFields.supplierId = supplierId;
+            updatedFields.supplierName = supplierName;
+        }
+
+        // Effective values for batch syncing & calculations
+        const effectiveInvoiceNo = updatedFields.invoiceNo !== undefined ? updatedFields.invoiceNo : (existingPurchase.invoiceNo || "");
+        const effectivePurchaseDate = updatedFields.purchaseDate !== undefined ? updatedFields.purchaseDate : existingPurchase.purchaseDate;
+        const effectivePurchaseType = updatedFields.purchaseType;
+        const effectiveExchangeNo = updatedFields.exchangeNo !== undefined ? updatedFields.exchangeNo : existingPurchase.exchangeNo;
+        const effectiveSupplierId = hasSupplierUpdate ? supplierId : existingPurchase.supplierId;
+        const effectiveSupplierName = hasSupplierUpdate ? supplierName : (existingPurchase.supplierName || existingSup.name || "Wholesale Vendor");
+        const effectiveSupplierType = hasSupplierUpdate ? supplierType : (existingSup.type || "vendor");
+        const effectiveHasImei = updatedFields.hasImei !== undefined ? updatedFields.hasImei : Boolean(existingPurchase.hasImei);
+        const effectiveProductType = updatedFields.productType !== undefined ? updatedFields.productType : existingPurchase.productType;
+
+        // 3. Variants Normalization
+        const oldVariants = Array.isArray(existingPurchase.variants) ? existingPurchase.variants : [];
+        const variantsProvided = Array.isArray(data.variants);
+        const assignedVariantIds = new Set(
+            oldVariants.map((v) => v.variantId).filter(Boolean)
+        );
+
+        const nextVariants = variantsProvided
+            ? await Promise.all(
+                data.variants.map(async (v) => {
+                    const variantId = v.variantId || await generateVariantId(assignedVariantIds);
+                    assignedVariantIds.add(variantId);
+                    const normalizedImeis = normalizeImeis(v.imeis);
+                    const seenVariantImei1 = new Set();
+                    for (const imeiObj of normalizedImeis) {
+                        const key = imeiObj.imei1.toLowerCase();
+                        if (seenVariantImei1.has(key)) {
+                            const dupErr = new Error(`Duplicate IMEI "${imeiObj.imei1}" in "${v.title || "variant"}".`);
+                            dupErr.statusCode = 400;
+                            throw dupErr;
+                        }
+                        seenVariantImei1.add(key);
+                    }
+                    const qty = v.quantity !== undefined && v.quantity !== ""
+                        ? Number(v.quantity)
+                        : (effectiveHasImei ? normalizedImeis.length : 0);
+
+                    return {
+                        ...v,
+                        variantId,
+                        title: v.title || (effectiveProductType === "simple" ? "Standard" : (Array.isArray(v.combination) ? v.combination.join(" / ") : "")),
+                        combination: Array.isArray(v.combination) ? v.combination : [],
+                        attributes: Array.isArray(v.attributes) ? v.attributes : [],
+                        barcode: typeof v.barcode === "string" ? v.barcode.trim() : (v.barcode || ""),
+                        purchasePrice: Number(v.purchasePrice) || 0,
+                        retailPrice: Number(v.retailPrice) || 0,
+                        mrp: Number(v.mrp) || 0,
+                        imeis: normalizedImeis,
+                        quantity: Number.isNaN(qty) ? 0 : qty,
+                        returnedQuantity: Number(v.returnedQuantity) || 0,
+                        returnedImeis: Array.isArray(v.returnedImeis) ? v.returnedImeis : []
+                    };
+                })
+            )
+            : oldVariants;
+
+        // 4. Sync with productCollection (when variants, productId, or batch metadata changed)
+        const batchMetaChanged =
+            data.invoiceNo !== undefined ||
+            data.purchaseDate !== undefined ||
+            hasSupplierUpdate;
+
+        if (variantsProvided || productChanged || batchMetaChanged) {
+            const batchInvoiceNo = effectiveInvoiceNo || (effectivePurchaseType === "exchange" ? effectiveExchangeNo : "") || "";
+            const batchDateObj = effectivePurchaseDate ? new Date(effectivePurchaseDate) : (existingPurchase.createdAt ? new Date(existingPurchase.createdAt) : new Date());
+
+            if (productChanged) {
+                let newProduct = null;
+                if (newProductIdStr && ObjectId.isValid(newProductIdStr)) {
+                    newProduct = await productCollection.findOne(
+                        { _id: new ObjectId(newProductIdStr) },
+                        { projection: { variants: 1, productType: 1 } }
+                    );
+
+                    if (!newProduct) {
+                        return res.status(404).send({ message: "Target product not found" });
+                    }
+                }
+
+                // Remove old batches from old product (if unsold)
+                if (oldProductIdStr && ObjectId.isValid(oldProductIdStr)) {
+                    const oldProduct = await productCollection.findOne(
+                        { _id: new ObjectId(oldProductIdStr) },
+                        { projection: { variants: 1, productType: 1 } }
+                    );
+
+                    if (oldProduct) {
+                        const oldProdVariants = Array.isArray(oldProduct.variants) ? [...oldProduct.variants] : [];
+                        const isOldSimple = oldProduct.productType === "simple" || existingPurchase.productType === "simple";
+
+                        for (const oldVar of oldVariants) {
+                            const pvIdx = findProductVariantIndex(oldProdVariants, oldVar, isOldSimple);
+                            if (pvIdx === -1) continue;
+
+                            const pv = oldProdVariants[pvIdx];
+                            const batches = Array.isArray(pv.batches) ? [...pv.batches] : [];
+                            const bIdx = findMatchingBatchIndex(batches, existingPurchase, oldVar);
+
+                            if (bIdx !== -1) {
+                                const oldBatch = batches[bIdx];
+                                const soldQty = Math.max(0, (Number(oldBatch.receivedQuantity) || 0) - (Number(oldBatch.remainingQuantity) || 0));
+                                if (soldQty > 0) {
+                                    return res.status(400).send({
+                                        message: `Cannot change product because ${soldQty} unit(s) of "${oldVar.title || "variant"}" from this purchase have already been sold.`
+                                    });
+                                }
+                                batches.splice(bIdx, 1);
+                                const nextProdQty = Math.max(0, (Number(pv.quantity) || 0) - (Number(oldBatch.remainingQuantity) || 0));
+                                oldProdVariants[pvIdx] = {
+                                    ...pv,
+                                    quantity: nextProdQty,
+                                    batches,
+                                    imeis: rebuildActiveImeis(batches),
+                                    updatedAt: new Date()
+                                };
+                            }
+                        }
+
+                        await productCollection.updateOne(
+                            { _id: new ObjectId(oldProductIdStr) },
+                            {
+                                $set: {
+                                    variants: oldProdVariants,
+                                    quantity: calcTotalProductStock(oldProdVariants),
+                                    updatedAt: new Date()
+                                }
+                            }
+                        );
+                    }
+                }
+
+                // Add incoming variants as new batches to the new product
+                if (newProduct) {
+                    const newProdVariants = Array.isArray(newProduct.variants) ? [...newProduct.variants] : [];
+                    const isNewSimple = newProduct.productType === "simple" || effectiveProductType === "simple";
+
+                    for (const incoming of nextVariants) {
+                        const incomingQty = Number(incoming.quantity) || 0;
+                        const batchId = incoming.batchId || new ObjectId().toString();
+                        incoming.batchId = batchId;
+
+                        const newBatch = {
+                            batchId,
+                            invoiceNo: batchInvoiceNo,
+                            supplierId: effectiveSupplierId || null,
+                            supplierName: effectiveSupplierName,
+                            supplierType: effectiveSupplierType,
+                            purchasePrice: Number(incoming.purchasePrice) || 0,
+                            receivedQuantity: incomingQty,
+                            remainingQuantity: incomingQty,
+                            imeis: incoming.imeis,
+                            purchaseDate: batchDateObj,
+                            createdAt: new Date()
+                        };
+
+                        const matchIdx = findProductVariantIndex(newProdVariants, incoming, isNewSimple);
+                        if (matchIdx !== -1) {
+                            const existingVar = newProdVariants[matchIdx];
+                            const existingBatches = Array.isArray(existingVar.batches) ? [...existingVar.batches] : [];
+                            if (incomingQty > 0) {
+                                existingBatches.push(newBatch);
+                            }
+                            const { purchasePrice, lastPurchasePrice, ...cleanedExisting } = existingVar;
+                            newProdVariants[matchIdx] = {
+                                variantId: existingVar.variantId || incoming.variantId,
+                                ...cleanedExisting,
+                                title: existingVar.title || incoming.title || (isNewSimple ? "Standard" : ""),
+                                combination: existingVar.combination || incoming.combination || [],
+                                quantity: (Number(existingVar.quantity) || 0) + incomingQty,
+                                retailPrice: Number(incoming.retailPrice) || existingVar.retailPrice || 0,
+                                mrp: Number(incoming.mrp) || existingVar.mrp || 0,
+                                barcode: incoming.barcode || existingVar.barcode || "",
+                                batches: existingBatches,
+                                imeis: rebuildActiveImeis(existingBatches),
+                                updatedAt: new Date()
+                            };
+                        } else {
+                            newProdVariants.push({
+                                variantId: incoming.variantId,
+                                title: incoming.title || (isNewSimple ? "Standard" : ""),
+                                combination: Array.isArray(incoming.combination) ? incoming.combination : [],
+                                attributes: Array.isArray(incoming.attributes) ? incoming.attributes : [],
+                                barcode: incoming.barcode || "",
+                                retailPrice: Number(incoming.retailPrice) || 0,
+                                mrp: Number(incoming.mrp) || 0,
+                                quantity: incomingQty,
+                                batches: incomingQty > 0 ? [newBatch] : [],
+                                imeis: incoming.imeis,
+                                createdAt: new Date(),
+                                updatedAt: new Date()
+                            });
+                        }
+                    }
+
+                    await productCollection.updateOne(
+                        { _id: new ObjectId(newProductIdStr) },
+                        {
+                            $set: {
+                                variants: newProdVariants,
+                                quantity: calcTotalProductStock(newProdVariants),
+                                ...(effectiveHasImei ? { hasImei: true } : {}),
+                                updatedAt: new Date()
+                            }
+                        }
+                    );
+                }
+            } else if (oldProductIdStr && ObjectId.isValid(oldProductIdStr)) {
+                // Same product: update matching batches, remove deleted variant batches, add new variant batches
+                const product = await productCollection.findOne(
+                    { _id: new ObjectId(oldProductIdStr) },
+                    { projection: { variants: 1, productType: 1 } }
+                );
+
+                if (product) {
+                    const prodVariants = Array.isArray(product.variants) ? [...product.variants] : [];
+                    const isSimple = product.productType === "simple" || effectiveProductType === "simple";
+                    const matchedOldVariantKeys = new Set();
+
+                    // Match old -> new helper
+                    const findOldVariant = (incoming) => {
+                        return oldVariants.find((ov, idx) => {
+                            if (matchedOldVariantKeys.has(idx)) return false;
+                            if (incoming.variantId && ov.variantId && incoming.variantId === ov.variantId) return true;
+                            const inTitle = (incoming.title || "").trim().toLowerCase();
+                            const ovTitle = (ov.title || "").trim().toLowerCase();
+                            if (inTitle && ovTitle && inTitle === ovTitle) return true;
+                            const inBar = (incoming.barcode || "").trim().toLowerCase();
+                            const ovBar = (ov.barcode || "").trim().toLowerCase();
+                            if (inBar && ovBar && inBar === ovBar) return true;
+                            return false;
+                        });
+                    };
+
+                    // First validate all updates/removals before mutating DB
+                    for (const incoming of nextVariants) {
+                        const oldVar = findOldVariant(incoming);
+                        const oldVarIdx = oldVar ? oldVariants.indexOf(oldVar) : -1;
+                        if (oldVarIdx !== -1) matchedOldVariantKeys.add(oldVarIdx);
+
+                        const targetIdx = findProductVariantIndex(prodVariants, oldVar || incoming, isSimple);
+                        if (oldVar && targetIdx !== -1) {
+                            const pv = prodVariants[targetIdx];
+                            const batches = Array.isArray(pv.batches) ? [...pv.batches] : [];
+                            const bIdx = findMatchingBatchIndex(batches, existingPurchase, oldVar);
+
+                            if (bIdx !== -1) {
+                                const oldBatch = batches[bIdx];
+                                const oldReceived = Number(oldBatch.receivedQuantity) || 0;
+                                const oldRemaining = Number(oldBatch.remainingQuantity) || 0;
+                                const soldQty = Math.max(0, oldReceived - oldRemaining);
+                                const newQty = Number(incoming.quantity) || 0;
+
+                                if (variantsProvided && newQty < soldQty) {
+                                    return res.status(400).send({
+                                        message: `Quantity for "${incoming.title || "variant"}" cannot be less than ${soldQty} (already sold).`
+                                    });
+                                }
+
+                                let nextBatchImeis = oldBatch.imeis;
+                                if (variantsProvided) {
+                                    if (soldQty > 0) {
+                                        const oldPurchasedImeis = normalizeImeis(oldVar.imeis);
+                                        const oldBatchActiveImeis = normalizeImeis(oldBatch.imeis);
+                                        const activeBatchImeiSet = new Set(oldBatchActiveImeis.map((x) => x.imei1.toLowerCase()));
+                                        const soldImeis = oldPurchasedImeis.filter((x) => !activeBatchImeiSet.has(x.imei1.toLowerCase()));
+                                        const soldImei1Set = new Set(soldImeis.map((x) => x.imei1.toLowerCase()));
+
+                                        if (soldImeis.length > 0) {
+                                            const incomingImei1Set = new Set(incoming.imeis.map((x) => x.imei1.toLowerCase()));
+                                            const missingSoldImeis = soldImeis.filter((x) => !incomingImei1Set.has(x.imei1.toLowerCase()));
+                                            if (missingSoldImeis.length > 0) {
+                                                return res.status(400).send({
+                                                    message: `Cannot remove or alter already-sold IMEI(s) (${missingSoldImeis.map((x) => x.imei1).join(", ")}) for "${incoming.title || "variant"}".`
+                                                });
+                                            }
+                                            nextBatchImeis = incoming.imeis.filter((x) => !soldImei1Set.has(x.imei1.toLowerCase()));
+                                        } else {
+                                            nextBatchImeis = incoming.imeis;
+                                        }
+
+                                        const newRemaining = Math.max(0, newQty - soldQty);
+                                        if ((effectiveHasImei || oldBatchActiveImeis.length > 0 || soldImeis.length > 0) && nextBatchImeis.length > newRemaining) {
+                                            return res.status(400).send({
+                                                message: `Active IMEI count (${nextBatchImeis.length}) exceeds remaining unsold quantity (${newRemaining}) for "${incoming.title || "variant"}".`
+                                            });
+                                        }
+                                    } else {
+                                        nextBatchImeis = incoming.imeis;
+                                    }
+                                }
+
+                                const updatedBatch = {
+                                    ...oldBatch,
+                                    invoiceNo: batchInvoiceNo,
+                                    supplierId: effectiveSupplierId || null,
+                                    supplierName: effectiveSupplierName,
+                                    supplierType: effectiveSupplierType,
+                                    purchasePrice: Number(incoming.purchasePrice) || 0,
+                                    receivedQuantity: variantsProvided ? newQty : oldReceived,
+                                    remainingQuantity: variantsProvided ? Math.max(0, newQty - soldQty) : oldRemaining,
+                                    imeis: nextBatchImeis,
+                                    purchaseDate: batchDateObj,
+                                    updatedAt: new Date()
+                                };
+                                incoming.batchId = oldBatch.batchId;
+                                batches[bIdx] = updatedBatch;
+
+                                const qtyDelta = variantsProvided ? (updatedBatch.remainingQuantity - oldRemaining) : 0;
+                                const { purchasePrice, lastPurchasePrice, ...cleanedPv } = pv;
+                                prodVariants[targetIdx] = {
+                                    ...cleanedPv,
+                                    title: variantsProvided ? (incoming.title || pv.title) : pv.title,
+                                    barcode: variantsProvided ? (incoming.barcode || pv.barcode) : pv.barcode,
+                                    retailPrice: variantsProvided ? (Number(incoming.retailPrice) || pv.retailPrice || 0) : pv.retailPrice,
+                                    mrp: variantsProvided ? (Number(incoming.mrp) || pv.mrp || 0) : pv.mrp,
+                                    quantity: Math.max(0, (Number(pv.quantity) || 0) + qtyDelta),
+                                    batches,
+                                    imeis: rebuildActiveImeis(batches),
+                                    updatedAt: new Date()
+                                };
+                            } else if (variantsProvided) {
+                                // Batch wasn't found previously; append as a new batch
+                                const newQty = Number(incoming.quantity) || 0;
+                                const batchId = incoming.batchId || new ObjectId().toString();
+                                incoming.batchId = batchId;
+                                const newBatch = {
+                                    batchId,
+                                    invoiceNo: batchInvoiceNo,
+                                    supplierId: effectiveSupplierId || null,
+                                    supplierName: effectiveSupplierName,
+                                    supplierType: effectiveSupplierType,
+                                    purchasePrice: Number(incoming.purchasePrice) || 0,
+                                    receivedQuantity: newQty,
+                                    remainingQuantity: newQty,
+                                    imeis: incoming.imeis,
+                                    purchaseDate: batchDateObj,
+                                    createdAt: new Date()
+                                };
+                                if (newQty > 0) batches.push(newBatch);
+                                const { purchasePrice, lastPurchasePrice, ...cleanedPv } = pv;
+                                prodVariants[targetIdx] = {
+                                    ...cleanedPv,
+                                    barcode: incoming.barcode || pv.barcode,
+                                    retailPrice: Number(incoming.retailPrice) || pv.retailPrice || 0,
+                                    mrp: Number(incoming.mrp) || pv.mrp || 0,
+                                    quantity: (Number(pv.quantity) || 0) + newQty,
+                                    batches,
+                                    imeis: rebuildActiveImeis(batches),
+                                    updatedAt: new Date()
+                                };
+                            }
+                        } else if (variantsProvided) {
+                            // Brand new variant added to this purchase
+                            const newQty = Number(incoming.quantity) || 0;
+                            const batchId = incoming.batchId || new ObjectId().toString();
+                            incoming.batchId = batchId;
+                            const newBatch = {
+                                batchId,
+                                invoiceNo: batchInvoiceNo,
+                                supplierId: effectiveSupplierId || null,
+                                supplierName: effectiveSupplierName,
+                                supplierType: effectiveSupplierType,
+                                purchasePrice: Number(incoming.purchasePrice) || 0,
+                                receivedQuantity: newQty,
+                                remainingQuantity: newQty,
+                                imeis: incoming.imeis,
+                                purchaseDate: batchDateObj,
+                                createdAt: new Date()
+                            };
+
+                            if (targetIdx !== -1) {
+                                const pv = prodVariants[targetIdx];
+                                const batches = Array.isArray(pv.batches) ? [...pv.batches] : [];
+                                if (newQty > 0) batches.push(newBatch);
+                                const { purchasePrice, lastPurchasePrice, ...cleanedPv } = pv;
+                                prodVariants[targetIdx] = {
+                                    ...cleanedPv,
+                                    barcode: incoming.barcode || pv.barcode,
+                                    retailPrice: Number(incoming.retailPrice) || pv.retailPrice || 0,
+                                    mrp: Number(incoming.mrp) || pv.mrp || 0,
+                                    quantity: (Number(pv.quantity) || 0) + newQty,
+                                    batches,
+                                    imeis: rebuildActiveImeis(batches),
+                                    updatedAt: new Date()
+                                };
+                            } else {
+                                prodVariants.push({
+                                    variantId: incoming.variantId,
+                                    title: incoming.title || (isSimple ? "Standard" : ""),
+                                    combination: Array.isArray(incoming.combination) ? incoming.combination : [],
+                                    attributes: Array.isArray(incoming.attributes) ? incoming.attributes : [],
+                                    barcode: incoming.barcode || "",
+                                    retailPrice: Number(incoming.retailPrice) || 0,
+                                    mrp: Number(incoming.mrp) || 0,
+                                    quantity: newQty,
+                                    batches: newQty > 0 ? [newBatch] : [],
+                                    imeis: incoming.imeis,
+                                    createdAt: new Date(),
+                                    updatedAt: new Date()
+                                });
+                            }
+                        }
+                    }
+
+                    // Handle removed variants (only if caller sent a new variants array)
+                    if (variantsProvided) {
+                        for (let i = 0; i < oldVariants.length; i++) {
+                            if (matchedOldVariantKeys.has(i)) continue;
+                            const removedVar = oldVariants[i];
+                            const pvIdx = findProductVariantIndex(prodVariants, removedVar, isSimple);
+                            if (pvIdx === -1) continue;
+
+                            const pv = prodVariants[pvIdx];
+                            const batches = Array.isArray(pv.batches) ? [...pv.batches] : [];
+                            const bIdx = findMatchingBatchIndex(batches, existingPurchase, removedVar);
+                            if (bIdx === -1) continue;
+
+                            const oldBatch = batches[bIdx];
+                            const soldQty = Math.max(0, (Number(oldBatch.receivedQuantity) || 0) - (Number(oldBatch.remainingQuantity) || 0));
+                            if (soldQty > 0) {
+                                return res.status(400).send({
+                                    message: `Cannot remove "${removedVar.title || "variant"}" because ${soldQty} unit(s) from this purchase have already been sold.`
+                                });
+                            }
+
+                            batches.splice(bIdx, 1);
+                            prodVariants[pvIdx] = {
+                                ...pv,
+                                quantity: Math.max(0, (Number(pv.quantity) || 0) - (Number(oldBatch.remainingQuantity) || 0)),
+                                batches,
+                                imeis: rebuildActiveImeis(batches),
+                                updatedAt: new Date()
+                            };
+                        }
+                    }
+
+                    await productCollection.updateOne(
+                        { _id: new ObjectId(oldProductIdStr) },
+                        {
+                            $set: {
+                                variants: prodVariants,
+                                quantity: calcTotalProductStock(prodVariants),
+                                ...(effectiveHasImei ? { hasImei: true } : {}),
+                                updatedAt: new Date()
+                            }
+                        }
+                    );
+                }
+            }
+        }
+
+        if (variantsProvided) {
+            updatedFields.variants = nextVariants;
+        }
+
+        // 5. Recompute Totals & Costs
+        let totalQty = 0;
+        let subtotal = 0;
+        let totalImeis = 0;
+        for (const v of nextVariants) {
+            const q = Number(v.quantity) || 0;
+            const p = Number(v.purchasePrice) || 0;
+            totalQty += q;
+            subtotal += q * p;
+            if (Array.isArray(v.imeis)) totalImeis += v.imeis.length;
+        }
+
+        const shippingCost = data.shippingCost !== undefined ? (Number(data.shippingCost) || 0) : (Number(existingPurchase.shippingCost) || 0);
+        const extraCost = data.extraCost !== undefined ? (Number(data.extraCost) || 0) : (Number(existingPurchase.extraCost) || 0);
+        const includeShippingInTotal = data.includeShippingInTotal !== undefined ? data.includeShippingInTotal === true : existingPurchase.includeShippingInTotal === true;
+        const includeExtraInTotal = data.includeExtraInTotal !== undefined ? data.includeExtraInTotal === true : existingPurchase.includeExtraInTotal === true;
+
+        const computedTotalCost = subtotal + (includeShippingInTotal ? shippingCost : 0) + (includeExtraInTotal ? extraCost : 0);
+        const totalCost = data.totalCost !== undefined && data.totalCost !== ""
+            ? Number(data.totalCost)
+            : computedTotalCost;
+
+        updatedFields.totalQuantity = totalQty;
+        updatedFields.subtotal = subtotal;
+        updatedFields.shippingCost = shippingCost;
+        updatedFields.extraCost = extraCost;
+        updatedFields.includeShippingInTotal = includeShippingInTotal;
+        updatedFields.includeExtraInTotal = includeExtraInTotal;
+        updatedFields.totalCost = totalCost;
+        updatedFields.totalVariants = nextVariants.length;
+        updatedFields.totalImeis = totalImeis;
+
+        // 6. Payment, Due, and Multi-Installment Tracking
+        const paymentMethod = data.paymentMethod !== undefined
+            ? data.paymentMethod
+            : (existingPurchase.paymentMethod || (effectivePurchaseType === "exchange" ? "Trade-In Credit" : "Cash"));
+        if (data.paymentNote !== undefined) {
+            updatedFields.paymentNote = typeof data.paymentNote === "string" ? data.paymentNote.trim() : data.paymentNote;
+        }
+
+        const localPaymentIds = new Set(
+            (Array.isArray(existingPurchase.payments) ? existingPurchase.payments : [])
+                .map((p) => p.paymentId)
+                .filter(Boolean)
+        );
+
+        let payments = Array.isArray(existingPurchase.payments) ? existingPurchase.payments : [];
+        if (Array.isArray(data.payments)) {
+            payments = await Promise.all(
+                data.payments.map(async (p) => {
+                    const paymentId = p.paymentId || await generatePaymentId(localPaymentIds);
+                    localPaymentIds.add(paymentId);
+                    return {
+                        paymentId,
+                        amount: Number(p.amount) || 0,
+                        method: p.method || paymentMethod,
+                        date: p.date ? new Date(p.date) : new Date(),
+                        note: p.note || updatedFields.paymentNote || ""
+                    };
+                })
+            );
+        }
+
+        const paidAmount = data.paidAmount !== undefined && data.paidAmount !== ""
+            ? Math.max(0, Number(data.paidAmount))
+            : (Array.isArray(data.payments)
+                ? payments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0)
+                : (Number(existingPurchase.paidAmount) || 0));
+
+        const dueAmount = Math.max(0, totalCost - paidAmount);
+        const paymentStatus = data.paymentStatus || (dueAmount === 0 ? "paid" : (paidAmount > 0 ? "partial" : "due"));
+
+        updatedFields.paymentMethod = paymentMethod;
+        updatedFields.payments = payments;
+        updatedFields.paidAmount = paidAmount;
+        updatedFields.dueAmount = dueAmount;
+        updatedFields.paymentStatus = paymentStatus;
+
+        // 7. Timestamp & Persist
+        updatedFields.updatedAt = new Date();
+
+        await purchaseCollection.updateOne(
+            { _id: new ObjectId(id) },
+            { $set: updatedFields }
+        );
+
+        const updatedPurchase = await purchaseCollection.findOne({ _id: new ObjectId(id) });
+
+        res.send({
+            success: true,
+            message: "Purchase updated successfully",
+            purchase: updatedPurchase
+        });
+    } catch (err) {
+        if (err.statusCode === 400) {
+            return res.status(400).send({ message: err.message });
+        }
+        console.error("Error updating purchase:", err);
+        res.status(500).send({ message: "Failed to update purchase", error: err.message });
+    }
+};
+
 module.exports = {
     getPurchases,
     getPurchaseById,
     deletePurchase,
-    createPurchase
+    createPurchase,
+    updatePurchase
 };

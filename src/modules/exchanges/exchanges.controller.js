@@ -27,6 +27,167 @@ const safeFirstString = (arrExpr) => ({
     ]
 });
 
+const roundMoney = (val) => Math.round((Number(val) || 0) * 100) / 100;
+
+function extractProductImage(doc) {
+    if (!doc) return "";
+    if (typeof doc.image === "string" && doc.image.trim()) return doc.image.trim();
+    if (Array.isArray(doc.images) && doc.images.length > 0) {
+        const first = doc.images[0];
+        if (typeof first === "string" && first.trim()) return first.trim();
+        if (typeof first === "object" && first !== null && typeof first.url === "string" && first.url.trim()) {
+            return first.url.trim();
+        }
+    }
+    return "";
+}
+
+async function resolveExchangeRepairAddon(purchaseCollection, storeProduct) {
+    if (!storeProduct?.isExchange || !storeProduct?.exchangeNo) return 0;
+    const exDoc = await purchaseCollection.findOne(
+        { exchangeNo: storeProduct.exchangeNo },
+        { projection: { extraCost: 1, "exchangeDetails.repairCost": 1 } }
+    );
+    return Math.max(0, Number(exDoc?.extraCost ?? exDoc?.exchangeDetails?.repairCost ?? 0) || 0);
+}
+
+function resolveStoreVariantIndex(storeProduct, { variantId = "", barcode = "", variantTitle = "" } = {}) {
+    if (!storeProduct || !Array.isArray(storeProduct.variants)) return -1;
+    const tVarId = String(variantId || "").trim();
+    const tBarcode = String(barcode || "").trim();
+    const tVarTitle = String(variantTitle || "").trim();
+
+    if (tVarId) {
+        const idx = storeProduct.variants.findIndex((v) => String(v.variantId || "").trim() === tVarId);
+        if (idx !== -1) return idx;
+    }
+    if (tBarcode) {
+        const idx = storeProduct.variants.findIndex((v) => String(v.barcode || "").trim() === tBarcode);
+        if (idx !== -1) return idx;
+    }
+    if (tVarTitle) {
+        const idx = storeProduct.variants.findIndex((v) => String(v.title || "").trim() === tVarTitle);
+        if (idx !== -1) return idx;
+    }
+    if (storeProduct.variants.length === 1) {
+        return 0;
+    }
+    return -1;
+}
+
+async function resolveStoreUnitFallbackCost(purchaseCollection, storeProduct, variantIdx, imeiStr, getImeiVal) {
+    const v = storeProduct?.variants?.[variantIdx];
+    if (!v) return 0;
+    const batches = Array.isArray(v.batches) ? v.batches : [];
+    let baseCost = 0;
+
+    if (imeiStr) {
+        const matchedBatch = batches.find(
+            (b) =>
+                (Number(b.purchasePrice) || 0) > 0 &&
+                Array.isArray(b.imeis) &&
+                b.imeis.some((im) => getImeiVal(im) === imeiStr)
+        );
+        if (matchedBatch) {
+            baseCost = Number(matchedBatch.purchasePrice) || 0;
+        }
+    }
+
+    if (baseCost <= 0) {
+        const firstPositiveBatch = batches.find((b) => (Number(b.purchasePrice) || 0) > 0);
+        baseCost = Number(firstPositiveBatch?.purchasePrice ?? v.purchasePrice ?? 0) || 0;
+    }
+
+    const repairAddon = await resolveExchangeRepairAddon(purchaseCollection, storeProduct);
+    return roundMoney(baseCost + repairAddon);
+}
+
+async function findActiveInboundResale(salesCollection, inboundProductId) {
+    if (!inboundProductId) return null;
+    const idStr = inboundProductId.toString();
+    const candidates = await salesCollection
+        .find(
+            {
+                orderStatus: { $nin: ["returned", "cancelled"] },
+                returnStatus: { $ne: "full" },
+                "items.productId": { $in: [inboundProductId, idStr] }
+            },
+            { projection: { _id: 1, invoiceNo: 1, items: 1 } }
+        )
+        .toArray();
+
+    for (const sale of candidates) {
+        const items = Array.isArray(sale.items) ? sale.items : [];
+        const hasActiveItem = items.some((item) => {
+            if (String(item?.productId || "") !== idStr) return false;
+            if (item?.returnStatus === "full") return false;
+            const origQty = Math.max(1, Number(item?.quantity) || 1);
+            const retQty = Math.max(0, Number(item?.returnedQuantity) || 0);
+            return retQty < origQty;
+        });
+        if (hasActiveItem) return sale;
+    }
+    return null;
+}
+
+const VALID_EXCHANGE_CASH_METHODS = ["Cash", "bKash", "Nagad", "Card", "Bank Transfer", "Others"];
+
+function reconcileSubmittedSettlements(existingList, submittedList, label = "installment") {
+    if (!Array.isArray(submittedList)) {
+        return { ok: true, items: existingList, changed: false };
+    }
+
+    const existingMap = new Map();
+    existingList.forEach((entry, idx) => {
+        const key = String(entry?.paymentId || `idx-${idx}`).trim();
+        existingMap.set(key, entry);
+    });
+
+    const seenIds = new Set();
+    const updatedItems = [];
+
+    for (const item of submittedList) {
+        const key = String(item?.paymentId || "").trim();
+        if (!key || !existingMap.has(key)) {
+            return { ok: false, message: `Unknown or invalid ${label} ID "${key || "(empty)"}".` };
+        }
+        if (seenIds.has(key)) {
+            return { ok: false, message: `Duplicate ${label} ID "${key}".` };
+        }
+        seenIds.add(key);
+
+        const method = String(item?.method || "").trim();
+        if (!VALID_EXCHANGE_CASH_METHODS.includes(method)) {
+            return { ok: false, message: `Invalid payment method "${method}" for ${label} ${key}.` };
+        }
+
+        const amount = roundMoney(Number(item?.amount));
+        if (!Number.isFinite(amount) || amount <= 0) {
+            return { ok: false, message: `Amount must be greater than 0 for ${label} ${key}.` };
+        }
+
+        const orig = existingMap.get(key);
+        updatedItems.push({
+            ...orig,
+            method,
+            amount
+        });
+    }
+
+    const changed =
+        updatedItems.length !== existingList.length ||
+        updatedItems.some((item, idx) => {
+            const orig = existingList[idx];
+            return (
+                String(item?.paymentId || "") !== String(orig?.paymentId || "") ||
+                item.method !== orig?.method ||
+                roundMoney(item.amount) !== roundMoney(orig?.amount)
+            );
+        });
+
+    return { ok: true, items: updatedItems, changed };
+}
+
 function validateVariantSpecsInput(variantSpecs) {
     if (!Array.isArray(variantSpecs)) return null;
     const seen = new Set();
@@ -433,7 +594,7 @@ function buildExchangeEnrichmentStages({ includeFullRelations = false } = {}) {
                             $switch: {
                                 branches: [
                                     { case: { $eq: ["$_inboundProd.status", "pending_repair"] }, then: "pending_repair" },
-                                    { case: { $eq: ["$_inboundProd.status", "deactive"] }, then: "deactive" },
+                                    { case: { $in: ["$_inboundProd.status", ["inactive", "deactive"]] }, then: "inactive" },
                                     { case: { $eq: ["$_inboundProd.status", "sold"] }, then: "sold" },
                                     { case: { $lte: ["$_inboundStock", 0] }, then: "sold" }
                                 ],
@@ -476,6 +637,8 @@ function buildExchangeEnrichmentStages({ includeFullRelations = false } = {}) {
                             variantTitle: { $ifNull: ["$_targetProd.variantTitle", { $ifNull: ["$_saleFirstItem.variantTitle", "Standard"] }] },
                             barcode: { $ifNull: ["$_targetProd.barcode", { $ifNull: ["$_saleFirstItem.barcode", ""] }] },
                             mrp: toSafeNumber({ $ifNull: ["$_sale.subtotal", { $ifNull: ["$_targetProd.mrp", 0] }] }),
+                            discountType: { $ifNull: ["$_sale.discountType", { $ifNull: ["$_targetProd.discountType", "flat"] }] },
+                            discountValue: toSafeNumber({ $ifNull: ["$_sale.discountValue", { $ifNull: ["$_targetProd.discountValue", 0] }] }),
                             discountAmount: toSafeNumber({ $ifNull: ["$_sale.discountAmount", { $ifNull: ["$_targetProd.discountAmount", 0] }] }),
                             finalPrice: toSafeNumber({ $ifNull: ["$_sale.totalPayable", { $ifNull: ["$_targetProd.finalPrice", { $ifNull: ["$_targetProd.price", 0] }] }] }),
                             selectedImei: {
@@ -593,7 +756,8 @@ function buildExchangeEnrichmentStages({ includeFullRelations = false } = {}) {
                                                     $and: [
                                                         { $eq: [{ $type: "$$p.method" }, "string"] },
                                                         { $ne: ["$$p.method", ""] },
-                                                        { $ne: ["$$p.method", "Trade-In Credit"] }
+                                                        { $ne: ["$$p.method", "Trade-In Credit"] },
+                                                        { $gt: [toSafeNumber("$$p.amount"), 0] }
                                                     ]
                                                 }
                                             }
@@ -605,7 +769,13 @@ function buildExchangeEnrichmentStages({ includeFullRelations = false } = {}) {
                                 0
                             ]
                         },
-                        { $ifNull: ["$paymentMethod", "Trade-In Credit"] }
+                        {
+                            $cond: [
+                                { $and: [{ $eq: [{ $type: "$paymentMethod" }, "string"] }, { $ne: ["$paymentMethod", ""] }] },
+                                "$paymentMethod",
+                                { $cond: ["$hasStoreDevice", "Trade-In Credit", "Due"] }
+                            ]
+                        }
                     ]
                 },
                 ...(includeFullRelations ? {
@@ -924,8 +1094,8 @@ const getExchanges = async (req, res) => {
                 postEnrichConditions.push({
                     $or: [
                         { cashPaymentMethod: exactMethodRegex },
-                        { "payments.method": exactMethodRegex },
-                        { "salePayments.method": exactMethodRegex }
+                        { payments: { $elemMatch: { method: exactMethodRegex, amount: { $gt: 0 } } } },
+                        { salePayments: { $elemMatch: { method: exactMethodRegex, amount: { $gt: 0 } } } }
                     ]
                 });
             }
@@ -938,11 +1108,12 @@ const getExchanges = async (req, res) => {
             postEnrichConditions.push({ physicalGrade: rawGrade });
         }
 
-        // 8. Live Inbound Device Status filter (active, pending_repair, sold, deactive, removed)
+        // 8. Live Inbound Device Status filter (active, pending_repair, sold, inactive, removed)
         const rawDeviceStatus = String(deviceStatus || status || "").trim().toLowerCase();
         if (rawDeviceStatus && rawDeviceStatus !== "all") {
             hasActiveFilters = true;
-            postEnrichConditions.push({ deviceStatus: rawDeviceStatus });
+            const normalizedFilterStatus = rawDeviceStatus === "deactive" ? "inactive" : rawDeviceStatus;
+            postEnrichConditions.push({ deviceStatus: normalizedFilterStatus });
         }
 
         // 9. Pending Repair boolean filter
@@ -1268,6 +1439,7 @@ const getExchangeById = async (req, res) => {
                         brand: 1,
                         model: 1,
                         image: 1,
+                        images: 1,
                         hasImei: 1,
                         status: 1,
                         quantity: 1,
@@ -1275,6 +1447,15 @@ const getExchangeById = async (req, res) => {
                     }
                 }
             );
+            if (targetProductDoc) {
+                const resolvedImg = extractProductImage(targetProductDoc);
+                if (!targetProductDoc.image && resolvedImg) {
+                    targetProductDoc.image = resolvedImg;
+                }
+                if (exchangeRecord.targetProduct && !exchangeRecord.targetProduct.image && resolvedImg) {
+                    exchangeRecord.targetProduct.image = resolvedImg;
+                }
+            }
             exchangeRecord.targetProductDoc = targetProductDoc || null;
         } else {
             exchangeRecord.targetProductDoc = null;
@@ -1363,7 +1544,8 @@ const createExchange = async (req, res) => {
         const hasImei = imeiList.length > 0;
 
         // 2b. Pre-validate Target Store Product, Variant & IMEI before creating trade-in records
-        const isBuybackOnly = !data.targetProduct; // Option 4
+        const hasTargetProduct = Boolean(data.targetProduct && data.targetProduct.productId);
+        const isBuybackOnly = !hasTargetProduct; // Option 4
         const getImeiVal = (im) => (typeof im === "object" && im !== null ? String(im.imei1 || "").trim() : String(im || "").trim());
         let preloadedStoreProduct = null;
         let matchedTargetVariantIndex = -1;
@@ -1377,7 +1559,7 @@ const createExchange = async (req, res) => {
             const targetProdId = new ObjectId(data.targetProduct.productId);
             preloadedStoreProduct = await productCollection.findOne(
                 { _id: targetProdId },
-                { projection: { variants: 1, hasImei: 1, status: 1, name: 1 } }
+                { projection: { variants: 1, hasImei: 1, status: 1, name: 1, image: 1, images: 1, mrp: 1, retailPrice: 1, isExchange: 1, exchangeNo: 1 } }
             );
 
             if (!preloadedStoreProduct || !Array.isArray(preloadedStoreProduct.variants)) {
@@ -1449,9 +1631,9 @@ const createExchange = async (req, res) => {
 
         // 3. Register Incoming Phone into productCollection (So it can be resold or repaired)
         const tradeInVariantId = await generateVariantId();
-        const tradeInValue = Math.max(0, Number(data.tradeInValue) || 0);
-        const repairCost = Math.max(0, Number(data.repairCost) || 0);
-        const totalInvestment = tradeInValue + repairCost;
+        const tradeInValue = roundMoney(Math.max(0, Number(data.tradeInValue) || 0));
+        const repairCost = roundMoney(Math.max(0, Number(data.repairCost) || 0));
+        const totalInvestment = roundMoney(tradeInValue + repairCost);
         const isPendingRepair = Boolean(data.isPendingRepair);
         const rawTargetResale = Math.max(0, Number(data.targetResalePrice) || 0);
         const isResalePriceSet = rawTargetResale > 0;
@@ -1520,38 +1702,61 @@ const createExchange = async (req, res) => {
         const rawShopPayout = Math.max(0, Number(data.shopPayoutAmount) || 0);
         const rawCustomerPaid = Math.max(0, Number(data.customerPaidAmount) || 0);
 
-        const storePrice = !isBuybackOnly
-            ? Math.max(0, Number(data.settlementSummary?.targetPrice ?? data.targetProduct?.price) || 0)
+        const matchedStoreVariant = !isBuybackOnly && preloadedStoreProduct && matchedTargetVariantIndex !== -1
+            ? preloadedStoreProduct.variants[matchedTargetVariantIndex]
+            : null;
+        const dbVariantMrp = Number(
+            matchedStoreVariant?.mrp ??
+            matchedStoreVariant?.retailPrice ??
+            preloadedStoreProduct?.mrp ??
+            preloadedStoreProduct?.retailPrice ??
+            0
+        ) || 0;
+        const storeBasePrice = !isBuybackOnly
+            ? roundMoney(dbVariantMrp > 0 ? dbVariantMrp : Math.max(0, Number(data.settlementSummary?.storeBasePrice ?? data.targetProduct?.mrp ?? data.targetProduct?.price ?? 0)))
             : 0;
-        const netDifference = storePrice - tradeInValue;
+        const discountType = data.discountType === "percent" ? "percent" : "flat";
+        const discountValue = !isBuybackOnly
+            ? Math.max(0, Number(data.storeDiscount ?? data.targetProduct?.discountValue) || 0)
+            : 0;
+        const discountAmount = !isBuybackOnly
+            ? roundMoney(
+                discountType === "percent"
+                    ? Math.min(storeBasePrice, (storeBasePrice * Math.min(100, discountValue)) / 100)
+                    : Math.min(storeBasePrice, discountValue)
+            )
+            : 0;
+        const storePrice = !isBuybackOnly ? roundMoney(Math.max(0, storeBasePrice - discountAmount)) : 0;
+
+        const netDifference = isBuybackOnly ? roundMoney(-tradeInValue) : roundMoney(storePrice - tradeInValue);
         const isPayOut = !isBuybackOnly && netDifference < 0;
         const isPayIn = !isBuybackOnly && netDifference > 0;
 
-        const customerPaidAmount = isPayIn ? Math.min(netDifference, rawCustomerPaid) : 0;
+        const customerPaidAmount = isPayIn ? roundMoney(Math.min(netDifference, rawCustomerPaid)) : 0;
         const shopPayoutAmount = isBuybackOnly
-            ? Math.min(tradeInValue, rawShopPayout)
-            : (isPayOut ? Math.min(Math.abs(netDifference), rawShopPayout) : 0);
+            ? roundMoney(Math.min(tradeInValue, rawShopPayout))
+            : (isPayOut ? roundMoney(Math.min(Math.abs(netDifference), rawShopPayout)) : 0);
 
-        const selectedCashMethod = data.paymentMethod || "Cash";
+        const selectedCashMethod = String(data.paymentMethod || "Cash").trim() || "Cash";
         const purchasePaid = isBuybackOnly
             ? shopPayoutAmount
-            : (isPayOut ? Math.min(tradeInValue, storePrice + shopPayoutAmount) : tradeInValue);
-        const purchaseDue = Math.max(0, tradeInValue - purchasePaid);
+            : (isPayOut ? roundMoney(Math.min(tradeInValue, storePrice + shopPayoutAmount)) : tradeInValue);
+        const purchaseDue = roundMoney(Math.max(0, tradeInValue - purchasePaid));
         const purchasePaymentMethod = isBuybackOnly
-            ? selectedCashMethod
+            ? (purchasePaid > 0 ? selectedCashMethod : "")
             : (isPayOut && shopPayoutAmount > 0 ? `Split (Trade-In + ${selectedCashMethod})` : "Trade-In Credit");
-        const purchasePaymentStatus = purchaseDue === 0 ? "paid" : (purchasePaid > 0 ? "partial" : "due");
+        const purchasePaymentStatus = purchaseDue <= 0 ? "paid" : (purchasePaid > 0 ? "partial" : "due");
 
         const purchasePayments = isBuybackOnly
-            ? [
-                {
+            ? (purchasePaid > 0
+                ? [{
                     paymentId: generatePaymentId(),
-                    method: purchasePaymentMethod,
+                    method: selectedCashMethod,
                     amount: purchasePaid,
                     date: now,
                     note: "Cash paid to customer for device buyback"
-                }
-            ]
+                }]
+                : [])
             : [
                 {
                     paymentId: generatePaymentId(),
@@ -1568,6 +1773,22 @@ const createExchange = async (req, res) => {
                     note: "Cash payout to customer for trade-in balance"
                 }] : [])
             ];
+
+        const resolvedCreateTargetImage = !isBuybackOnly
+            ? (String(data.targetProduct?.image || "").trim() || extractProductImage(preloadedStoreProduct))
+            : "";
+        const normalizedCreateTargetProduct = !isBuybackOnly && data.targetProduct
+            ? {
+                ...data.targetProduct,
+                image: resolvedCreateTargetImage,
+                mrp: storeBasePrice,
+                discountType,
+                discountValue,
+                discountAmount,
+                finalPrice: storePrice,
+                price: storePrice
+            }
+            : null;
 
         const purchaseDoc = {
             invoiceNo: exchangeNo,
@@ -1629,8 +1850,18 @@ const createExchange = async (req, res) => {
                 isPendingRepair: isPendingRepair,
                 isResalePriceSet: isResalePriceSet,
                 phonePhotos: data.phonePhotos || [],
-                targetProduct: data.targetProduct || null,
-                settlementSummary: data.settlementSummary || null
+                targetProduct: normalizedCreateTargetProduct,
+                settlementSummary: data.settlementSummary
+                    ? {
+                        ...data.settlementSummary,
+                        storeBasePrice,
+                        rawDiscount: discountValue,
+                        discountAmount,
+                        targetPrice: storePrice,
+                        hasStoreDevice: !isBuybackOnly,
+                        netDifference
+                    }
+                    : null
             },
 
             notes: typeof data.notes === "string" ? data.notes.trim() : "",
@@ -1752,15 +1983,16 @@ const createExchange = async (req, res) => {
                 );
 
                 // Financials for Sale
-                const subtotalPrice = Number(data.settlementSummary?.storeBasePrice || data.targetProduct.mrp) || storePrice;
-                const discountAmt = Number(data.settlementSummary?.discountAmount || data.targetProduct.discountAmount) || 0;
-                const tradeInAppliedToSale = Math.min(storePrice, tradeInValue);
-                const totalSettledPaid = Math.min(storePrice, tradeInAppliedToSale + customerPaidAmount);
-                const customerDue = Math.max(0, storePrice - totalSettledPaid);
-                const salePaymentStatus = customerDue === 0 ? "paid" : (totalSettledPaid > 0 ? "partial" : "due");
+                const subtotalPrice = storeBasePrice;
+                const discountAmt = discountAmount;
+                const tradeInAppliedToSale = roundMoney(Math.min(storePrice, tradeInValue));
+                const totalSettledPaid = roundMoney(Math.min(storePrice, tradeInAppliedToSale + customerPaidAmount));
+                const customerDue = roundMoney(Math.max(0, storePrice - totalSettledPaid));
+                const salePaymentStatus = customerDue <= 0 ? "paid" : (totalSettledPaid > 0 ? "partial" : "due");
                 const salePaymentMethod = customerPaidAmount > 0 ? `Split (Trade-In + ${selectedCashMethod})` : "Trade-In Credit";
 
-                const resolvedUnitCost = Math.round((Number(soldBatchCost) || 0) * 100) / 100;
+                const repairAddon = await resolveExchangeRepairAddon(purchaseCollection, storeProduct);
+                const resolvedUnitCost = roundMoney((Number(soldBatchCost) || 0) + repairAddon);
                 const saleDoc = {
                     invoiceNo: saleInvoiceNo,
                     isExchange: true,
@@ -1782,7 +2014,7 @@ const createExchange = async (req, res) => {
                             name: data.targetProduct.name,
                             brand: data.targetProduct.brand || "",
                             model: data.targetProduct.model || "",
-                            image: data.targetProduct.image || "",
+                            image: resolvedCreateTargetImage,
                             variantTitle: data.targetProduct.variantTitle || "Standard",
                             barcode: data.targetProduct.barcode || "",
                             priceType: "mrp",
@@ -1801,8 +2033,8 @@ const createExchange = async (req, res) => {
                     ],
 
                     subtotal: subtotalPrice,
-                    discountType: data.discountType || "flat",
-                    discountValue: Number(data.storeDiscount) || 0,
+                    discountType,
+                    discountValue,
                     discountAmount: discountAmt,
                     deliveryFee: 0,
                     totalPayable: storePrice,
@@ -2038,20 +2270,68 @@ const updateExchange = async (req, res) => {
             : (existingExchange.supplier?.address || "");
 
         // 2. Resolve Inbound Device & Pricing updates
-        const nextProductName = data.productName !== undefined
-            ? String(data.productName || "").trim()
-            : existingExchange.productName;
+        const currentProdStock = inboundProduct
+            ? (Array.isArray(inboundProduct.variants) && inboundProduct.variants.length > 0
+                ? inboundProduct.variants.reduce((sum, v) => sum + (Number(v.quantity) || 0), 0)
+                : (Number(inboundProduct.quantity) || 0))
+            : 0;
+        const isDeviceSoldOrRemoved = !inboundProduct || inboundProduct.status === "sold" || currentProdStock <= 0;
+
+        const nextProductName = isDeviceSoldOrRemoved
+            ? existingExchange.productName
+            : (data.productName !== undefined ? String(data.productName || "").trim() : existingExchange.productName);
         if (!nextProductName) {
             return res.status(400).send({ success: false, message: "Customer device name cannot be empty" });
         }
 
-        const nextBrand = data.brand !== undefined ? String(data.brand || "").trim() : (inboundProduct?.brand || "");
-        const nextModel = data.model !== undefined ? String(data.model || "").trim() : (inboundProduct?.model || "");
+        const nextBrand = isDeviceSoldOrRemoved
+            ? (inboundProduct?.brand || "")
+            : (data.brand !== undefined ? String(data.brand || "").trim() : (inboundProduct?.brand || ""));
+        const nextModel = isDeviceSoldOrRemoved
+            ? (inboundProduct?.model || "")
+            : (data.model !== undefined ? String(data.model || "").trim() : (inboundProduct?.model || ""));
         const firstExVariant = Array.isArray(existingExchange.variants) ? existingExchange.variants[0] : null;
         const firstProdVariant = Array.isArray(inboundProduct?.variants) ? inboundProduct.variants[0] : null;
-        const nextVariantTitle = data.variant !== undefined
-            ? (String(data.variant || "").trim() || "Standard")
-            : (firstExVariant?.title || firstProdVariant?.title || "Standard");
+
+        if (!isDeviceSoldOrRemoved && data.variantSpecs !== undefined) {
+            const variantValidationError = validateVariantSpecsInput(data.variantSpecs);
+            if (variantValidationError) {
+                return res.status(400).send({ success: false, message: variantValidationError });
+            }
+        }
+
+        let variantUpdateSpec = null;
+        let nextVariantTitle = firstExVariant?.title || firstProdVariant?.title || "Standard";
+        if (!isDeviceSoldOrRemoved) {
+            if (Array.isArray(data.variantSpecs)) {
+                variantUpdateSpec = normalizeExchangeVariantSpecs(data);
+                nextVariantTitle = variantUpdateSpec.title;
+            } else if (data.variant !== undefined) {
+                const rawLegacyVariant = String(data.variant || "").trim();
+                nextVariantTitle = rawLegacyVariant || "Standard";
+                if (nextVariantTitle === "Standard") {
+                    variantUpdateSpec = {
+                        hasStructuredSpecs: true,
+                        attributes: [],
+                        combination: [],
+                        variantTypes: [],
+                        variantAttributes: [],
+                        title: "Standard",
+                        productType: "simple"
+                    };
+                } else {
+                    variantUpdateSpec = {
+                        hasStructuredSpecs: true,
+                        attributes: [{ name: "Variant", value: nextVariantTitle }],
+                        combination: [nextVariantTitle],
+                        variantTypes: ["Variant"],
+                        variantAttributes: [{ name: "Variant", values: [nextVariantTitle] }],
+                        title: nextVariantTitle,
+                        productType: "variant"
+                    };
+                }
+            }
+        }
 
         const existingDetails = existingExchange.exchangeDetails || {};
         const nextPhysicalGrade = data.physicalGrade !== undefined
@@ -2085,34 +2365,30 @@ const updateExchange = async (req, res) => {
 
         const tradeInValue = Number(existingExchange.subtotal ?? firstExVariant?.purchasePrice ?? 0);
         const nextRepairCost = data.repairCost !== undefined
-            ? Math.max(0, Number(data.repairCost) || 0)
-            : Math.max(0, Number(existingExchange.extraCost ?? existingDetails.repairCost ?? 0));
-        const nextTotalInvestment = tradeInValue + nextRepairCost;
+            ? roundMoney(Math.max(0, Number(data.repairCost) || 0))
+            : roundMoney(Math.max(0, Number(existingExchange.extraCost ?? existingDetails.repairCost ?? 0)));
+        const nextTotalInvestment = roundMoney(tradeInValue + nextRepairCost);
 
         const currentResalePrice = Number(firstProdVariant?.mrp ?? firstExVariant?.mrp ?? firstExVariant?.retailPrice ?? 0);
-        const nextTargetResalePrice = data.targetResalePrice !== undefined
-            ? Math.max(0, Number(data.targetResalePrice) || 0)
-            : currentResalePrice;
+        const nextTargetResalePrice = isDeviceSoldOrRemoved
+            ? currentResalePrice
+            : (data.targetResalePrice !== undefined
+                ? roundMoney(Math.max(0, Number(data.targetResalePrice) || 0))
+                : currentResalePrice);
         const nextIsResalePriceSet = nextTargetResalePrice > 0
             ? true
             : Boolean(existingDetails.isResalePriceSet && nextTargetResalePrice > 0);
 
         // 3. Validate & resolve Device Lifecycle Status
-        const currentProdStock = inboundProduct
-            ? (Array.isArray(inboundProduct.variants) && inboundProduct.variants.length > 0
-                ? inboundProduct.variants.reduce((sum, v) => sum + (Number(v.quantity) || 0), 0)
-                : (Number(inboundProduct.quantity) || 0))
-            : 0;
-        const isDeviceSoldOrRemoved = !inboundProduct || inboundProduct.status === "sold" || currentProdStock <= 0;
-
         let nextDeviceStatus = inboundProduct?.status || (existingDetails.isPendingRepair ? "pending_repair" : "active");
         if (data.deviceStatus !== undefined) {
-            const requestedStatus = String(data.deviceStatus || "").trim().toLowerCase();
-            const allowedStatuses = ["active", "pending_repair", "deactive"];
+            const rawReqStatus = String(data.deviceStatus || "").trim().toLowerCase();
+            const requestedStatus = rawReqStatus === "deactive" ? "inactive" : rawReqStatus;
+            const allowedStatuses = ["active", "pending_repair", "inactive"];
             if (!allowedStatuses.includes(requestedStatus)) {
                 return res.status(400).send({
                     success: false,
-                    message: "Invalid device status. Allowed: active, pending_repair, deactive"
+                    message: "Invalid device status. Allowed: active, pending_repair, inactive"
                 });
             }
             if (isDeviceSoldOrRemoved) {
@@ -2140,15 +2416,15 @@ const updateExchange = async (req, res) => {
         let settledEntry = null;
 
         if (settleDueAmount > 0) {
-            const saleDue = Number(linkedSale?.dueAmount) || 0;
-            const purchaseDue = Number(existingExchange.dueAmount) || 0;
+            const saleDue = roundMoney(Number(linkedSale?.dueAmount) || 0);
+            const purchaseDue = roundMoney(Number(existingExchange.dueAmount) || 0);
 
             if (saleDue > 0 && linkedSale) {
-                const payAmt = Math.min(settleDueAmount, saleDue);
-                const newSaleDue = Math.max(0, saleDue - payAmt);
-                const newSalePaid = (Number(linkedSale.paidAmount) || 0) + payAmt;
-                const newCashPaid = (Number(linkedSale.cashPaid) || 0) + payAmt;
-                const newSalePayStatus = newSaleDue === 0 ? "paid" : "partial";
+                const payAmt = roundMoney(Math.min(settleDueAmount, saleDue));
+                const newSaleDue = roundMoney(Math.max(0, saleDue - payAmt));
+                const newSalePaid = roundMoney((Number(linkedSale.paidAmount) || 0) + payAmt);
+                const newCashPaid = roundMoney((Number(linkedSale.cashPaid) || 0) + payAmt);
+                const newSalePayStatus = newSaleDue <= 0 ? "paid" : "partial";
                 const newPaymentEntry = {
                     paymentId: generateExchangePaymentId(),
                     method: settlePaymentMethod,
@@ -2163,6 +2439,9 @@ const updateExchange = async (req, res) => {
                     cashPaid: newCashPaid,
                     dueAmount: newSaleDue,
                     paymentStatus: newSalePayStatus,
+                    ...(!linkedSale.paymentMethod || linkedSale.paymentMethod === "Trade-In Credit"
+                        ? { paymentMethod: `Split (Trade-In + ${settlePaymentMethod})` }
+                        : {}),
                     updatedAt: now
                 };
                 const saleUpdateOp = Array.isArray(linkedSale.payments)
@@ -2172,10 +2451,10 @@ const updateExchange = async (req, res) => {
                 await salesCollection.updateOne({ _id: linkedSale._id }, saleUpdateOp);
                 settledEntry = newPaymentEntry;
             } else if (purchaseDue > 0) {
-                const payAmt = Math.min(settleDueAmount, purchaseDue);
-                const newPurchaseDue = Math.max(0, purchaseDue - payAmt);
-                const newPurchasePaid = (Number(existingExchange.paidAmount) || 0) + payAmt;
-                const newPurchasePayStatus = newPurchaseDue === 0 ? "paid" : "partial";
+                const payAmt = roundMoney(Math.min(settleDueAmount, purchaseDue));
+                const newPurchaseDue = roundMoney(Math.max(0, purchaseDue - payAmt));
+                const newPurchasePaid = roundMoney((Number(existingExchange.paidAmount) || 0) + payAmt);
+                const newPurchasePayStatus = newPurchaseDue <= 0 ? "paid" : "partial";
                 const newPaymentEntry = {
                     paymentId: generateExchangePaymentId(),
                     method: settlePaymentMethod,
@@ -2188,6 +2467,11 @@ const updateExchange = async (req, res) => {
                 purchaseUpdateFields.paidAmount = newPurchasePaid;
                 purchaseUpdateFields.dueAmount = newPurchaseDue;
                 purchaseUpdateFields.paymentStatus = newPurchasePayStatus;
+                if (!linkedSale && (!existingExchange.paymentMethod || existingExchange.paymentMethod === "Due")) {
+                    purchaseUpdateFields.paymentMethod = settlePaymentMethod;
+                } else if (linkedSale && (!existingExchange.paymentMethod || existingExchange.paymentMethod === "Trade-In Credit")) {
+                    purchaseUpdateFields.paymentMethod = `Split (Trade-In + ${settlePaymentMethod})`;
+                }
                 if (Array.isArray(existingExchange.payments)) {
                     purchaseUpdateFields._pushPayment = newPaymentEntry;
                 } else {
@@ -2219,6 +2503,10 @@ const updateExchange = async (req, res) => {
                     ? {
                         ...v,
                         title: nextVariantTitle,
+                        ...(variantUpdateSpec ? {
+                            combination: variantUpdateSpec.combination,
+                            attributes: variantUpdateSpec.attributes
+                        } : {}),
                         retailPrice: nextTargetResalePrice,
                         mrp: nextTargetResalePrice
                     }
@@ -2269,6 +2557,10 @@ const updateExchange = async (req, res) => {
                     return {
                         ...v,
                         title: nextVariantTitle,
+                        ...(variantUpdateSpec ? {
+                            combination: variantUpdateSpec.combination,
+                            attributes: variantUpdateSpec.attributes
+                        } : {}),
                         retailPrice: nextTargetResalePrice,
                         mrp: nextTargetResalePrice,
                         batteryHealth: nextBatteryHealth,
@@ -2286,6 +2578,11 @@ const updateExchange = async (req, res) => {
                         name: nextProductName,
                         brand: nextBrand,
                         model: nextModel,
+                        ...(variantUpdateSpec ? {
+                            productType: variantUpdateSpec.productType,
+                            variantTypes: variantUpdateSpec.variantTypes,
+                            variantAttributes: variantUpdateSpec.variantAttributes
+                        } : {}),
                         status: isDeviceSoldOrRemoved ? inboundProduct.status : nextDeviceStatus,
                         variants: updatedProdVariants,
                         updatedAt: now
@@ -2368,17 +2665,7 @@ const fullUpdateExchange = async (req, res) => {
         });
 
         // Downstream lock checks & existing settlements
-        const resaleDoc = inboundProductId
-            ? await salesCollection.findOne(
-                {
-                    $or: [
-                        { "items.productId": inboundProductId },
-                        { "items.productId": inboundProductId.toString() }
-                    ]
-                },
-                { projection: { _id: 1, invoiceNo: 1 } }
-            )
-            : null;
+        const resaleDoc = await findActiveInboundResale(salesCollection, inboundProductId);
 
         const currentInboundStock = inboundProduct
             ? (Array.isArray(inboundProduct.variants) && inboundProduct.variants.length > 0
@@ -2390,8 +2677,31 @@ const fullUpdateExchange = async (req, res) => {
 
         const existingSaleSettlements = (Array.isArray(linkedSale?.payments) ? linkedSale.payments : []).filter(isExchangeSettlementEntry);
         const existingPurchaseSettlements = (Array.isArray(existingExchange.payments) ? existingExchange.payments : []).filter(isExchangeSettlementEntry);
-        const saleSettledTotal = existingSaleSettlements.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
-        const purchaseSettledTotal = existingPurchaseSettlements.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+
+        const saleSettlementRecon = reconcileSubmittedSettlements(
+            existingSaleSettlements,
+            data.saleSettlements,
+            "customer installment"
+        );
+        if (!saleSettlementRecon.ok) {
+            return res.status(400).send({ success: false, message: saleSettlementRecon.message });
+        }
+        const purchaseSettlementRecon = reconcileSubmittedSettlements(
+            existingPurchaseSettlements,
+            data.purchaseSettlements,
+            "shop payout installment"
+        );
+        if (!purchaseSettlementRecon.ok) {
+            return res.status(400).send({ success: false, message: purchaseSettlementRecon.message });
+        }
+
+        const activeSaleSettlements = saleSettlementRecon.items;
+        const activePurchaseSettlements = purchaseSettlementRecon.items;
+        const saleSettlementsChanged = saleSettlementRecon.changed;
+        const purchaseSettlementsChanged = purchaseSettlementRecon.changed;
+
+        const saleSettledTotal = roundMoney(activeSaleSettlements.reduce((sum, p) => sum + (Number(p.amount) || 0), 0));
+        const purchaseSettledTotal = roundMoney(activePurchaseSettlements.reduce((sum, p) => sum + (Number(p.amount) || 0), 0));
 
         // 1. Validate inputs before any database mutation
         const productName = String(data.productName || "").trim();
@@ -2469,95 +2779,21 @@ const fullUpdateExchange = async (req, res) => {
         const prevDiscountType = String(linkedSale?.discountType || existingExchange.exchangeDetails?.targetProduct?.discountType || "flat");
         const prevDiscountVal = Number(linkedSale?.discountValue || existingExchange.exchangeDetails?.targetProduct?.discountValue || 0);
 
-        const storeBasePrice = nextHasTarget
-            ? Math.max(0, Number(data.settlementSummary?.storeBasePrice ?? data.targetProduct?.mrp ?? 0))
-            : 0;
-        const discountType = data.discountType === "percent" ? "percent" : "flat";
-        const discountValue = nextHasTarget ? Math.max(0, Number(data.storeDiscount) || 0) : 0;
-        const discountAmount = nextHasTarget
-            ? (discountType === "percent"
-                ? Math.min(storeBasePrice, (storeBasePrice * Math.min(100, discountValue)) / 100)
-                : Math.min(storeBasePrice, discountValue))
-            : 0;
-        const storePrice = nextHasTarget ? Math.max(0, storeBasePrice - discountAmount) : 0;
-
-        if (hasOutboundReturn) {
-            const pricingChanged =
-                storeBasePrice !== prevStoreBasePrice ||
-                discountType !== prevDiscountType ||
-                discountValue !== prevDiscountVal;
-            if (!isSameStoreUnit || pricingChanged) {
-                return res.status(400).send({
-                    success: false,
-                    message: "Cannot modify outbound store device or sale pricing because the linked sale already has a return."
-                });
-            }
-        }
-
-        // Financials
-        const tradeInValue = Math.max(0, Number(data.tradeInValue) || 0);
-        const repairCost = Math.max(0, Number(data.repairCost) || 0);
-        const totalInvestment = tradeInValue + repairCost;
-        const isPendingRepair = isInboundSold ? false : Boolean(data.isPendingRepair);
-        const rawTargetResale = Math.max(0, Number(data.targetResalePrice) || 0);
-        const isResalePriceSet = rawTargetResale > 0;
-        const targetResalePrice = rawTargetResale > 0 ? rawTargetResale : (isPendingRepair ? 0 : tradeInValue);
-
-        if (!isInboundSold && !isPendingRepair && targetResalePrice <= 0) {
-            return res.status(400).send({
-                success: false,
-                message: "Please enter a valid Target Resale Price (> 0) for active stock."
-            });
-        }
-
-        const isBuybackOnly = !nextHasTarget || storePrice <= 0;
-        const netDifference = isBuybackOnly ? -tradeInValue : storePrice - tradeInValue;
-        const isPayOut = !isBuybackOnly && netDifference < 0;
-        const isPayIn = !isBuybackOnly && netDifference > 0;
-        const optionId = isBuybackOnly ? 4 : (netDifference === 0 ? 1 : (isPayIn ? 2 : 3));
-        const optionType = optionId === 1 ? "Exchange" : optionId === 2 ? "Pay-In" : optionId === 3 ? "Pay-Out" : "Purchase";
-
-        // Validate compatibility with already-recorded due settlements
-        if (saleSettledTotal > 0 && !isPayIn) {
-            return res.status(400).send({
-                success: false,
-                message: "Cannot switch exchange type away from Pay-In because customer due settlements have already been recorded."
-            });
-        }
-        if (saleSettledTotal > 0 && saleSettledTotal > netDifference) {
-            return res.status(400).send({
-                success: false,
-                message: `Already-settled customer due (৳${saleSettledTotal.toLocaleString()}) exceeds the new customer due (৳${netDifference.toLocaleString()}).`
-            });
-        }
-
-        const requiredShopCash = isBuybackOnly ? tradeInValue : (isPayOut ? Math.abs(netDifference) : 0);
-        if (purchaseSettledTotal > 0 && !(isPayOut || isBuybackOnly)) {
-            return res.status(400).send({
-                success: false,
-                message: "Cannot switch exchange type because shop payout due settlements have already been recorded."
-            });
-        }
-        if (purchaseSettledTotal > 0 && purchaseSettledTotal > requiredShopCash) {
-            return res.status(400).send({
-                success: false,
-                message: `Already-settled shop payout (৳${purchaseSettledTotal.toLocaleString()}) exceeds the new shop payout obligation (৳${requiredShopCash.toLocaleString()}).`
-            });
-        }
-
-        // Pre-validate new target store product when changing store unit
+        // Preload target store product (and validate new store unit when changed) before computing authoritative pricing
         let targetProdId = null;
+        let preloadedStoreProduct = null;
         let matchedTargetVariantIndex = -1;
         let requestedImeiObj = rawNextImei || null;
+        let sameStoreProduct = null;
 
         if (!isSameStoreUnit && nextHasTarget) {
             if (!ObjectId.isValid(nextProdIdStr)) {
                 return res.status(400).send({ success: false, message: "Invalid target store product ID" });
             }
             targetProdId = new ObjectId(nextProdIdStr);
-            const preloadedStoreProduct = await productCollection.findOne(
+            preloadedStoreProduct = await productCollection.findOne(
                 { _id: targetProdId },
-                { projection: { variants: 1, hasImei: 1, status: 1, name: 1 } }
+                { projection: { variants: 1, hasImei: 1, status: 1, name: 1, image: 1, images: 1, mrp: 1, retailPrice: 1, isExchange: 1, exchangeNo: 1 } }
             );
 
             if (!preloadedStoreProduct || !Array.isArray(preloadedStoreProduct.variants)) {
@@ -2570,21 +2806,11 @@ const fullUpdateExchange = async (req, res) => {
                 });
             }
 
-            if (nextVarId) {
-                matchedTargetVariantIndex = preloadedStoreProduct.variants.findIndex(
-                    (v) => String(v.variantId || "").trim() === nextVarId
-                );
-            } else if (nextBarcode) {
-                matchedTargetVariantIndex = preloadedStoreProduct.variants.findIndex(
-                    (v) => String(v.barcode || "").trim() === nextBarcode
-                );
-            } else if (nextVarTitle) {
-                matchedTargetVariantIndex = preloadedStoreProduct.variants.findIndex(
-                    (v) => String(v.title || "").trim() === nextVarTitle
-                );
-            } else if (preloadedStoreProduct.variants.length === 1) {
-                matchedTargetVariantIndex = 0;
-            }
+            matchedTargetVariantIndex = resolveStoreVariantIndex(preloadedStoreProduct, {
+                variantId: nextVarId,
+                barcode: nextBarcode,
+                variantTitle: nextVarTitle
+            });
 
             if (matchedTargetVariantIndex === -1) {
                 return res.status(400).send({
@@ -2623,13 +2849,168 @@ const fullUpdateExchange = async (req, res) => {
                 }
                 requestedImeiObj = foundImei;
             }
+        } else if (isSameStoreUnit && nextHasTarget && ObjectId.isValid(nextProdIdStr)) {
+            sameStoreProduct = await productCollection.findOne(
+                { _id: new ObjectId(nextProdIdStr) },
+                { projection: { variants: 1, image: 1, images: 1, mrp: 1, retailPrice: 1, isExchange: 1, exchangeNo: 1 } }
+            );
+        }
+
+        const matchedNewStoreVariant = !isSameStoreUnit && preloadedStoreProduct && matchedTargetVariantIndex !== -1
+            ? preloadedStoreProduct.variants[matchedTargetVariantIndex]
+            : null;
+        const dbNewVariantMrp = Number(
+            matchedNewStoreVariant?.mrp ??
+            matchedNewStoreVariant?.retailPrice ??
+            preloadedStoreProduct?.mrp ??
+            preloadedStoreProduct?.retailPrice ??
+            0
+        ) || 0;
+        const sameVariantIdx = isSameStoreUnit && sameStoreProduct
+            ? resolveStoreVariantIndex(sameStoreProduct, {
+                variantId: nextVarId || prevVarId,
+                barcode: nextBarcode,
+                variantTitle: nextVarTitle || prevVarTitle
+            })
+            : -1;
+        const matchedSameStoreVariant = sameVariantIdx !== -1 ? sameStoreProduct?.variants?.[sameVariantIdx] : null;
+        const dbSameVariantMrp = Number(
+            matchedSameStoreVariant?.mrp ??
+            matchedSameStoreVariant?.retailPrice ??
+            sameStoreProduct?.mrp ??
+            sameStoreProduct?.retailPrice ??
+            0
+        ) || 0;
+
+        const storeBasePrice = nextHasTarget
+            ? (isSameStoreUnit
+                ? roundMoney(prevStoreBasePrice > 0 ? prevStoreBasePrice : (dbSameVariantMrp > 0 ? dbSameVariantMrp : Math.max(0, Number(data.settlementSummary?.storeBasePrice ?? data.targetProduct?.mrp ?? 0))))
+                : roundMoney(dbNewVariantMrp > 0 ? dbNewVariantMrp : Math.max(0, Number(data.settlementSummary?.storeBasePrice ?? data.targetProduct?.mrp ?? 0))))
+            : 0;
+        const discountType = data.discountType === "percent" ? "percent" : "flat";
+        const discountValue = nextHasTarget ? Math.max(0, Number(data.storeDiscount) || 0) : 0;
+        const discountAmount = nextHasTarget
+            ? roundMoney(
+                discountType === "percent"
+                    ? Math.min(storeBasePrice, (storeBasePrice * Math.min(100, discountValue)) / 100)
+                    : Math.min(storeBasePrice, discountValue)
+            )
+            : 0;
+        const storePrice = nextHasTarget ? roundMoney(Math.max(0, storeBasePrice - discountAmount)) : 0;
+
+        // Financials
+        const tradeInValue = roundMoney(Math.max(0, Number(data.tradeInValue) || 0));
+        const repairCost = roundMoney(Math.max(0, Number(data.repairCost) || 0));
+        const totalInvestment = roundMoney(tradeInValue + repairCost);
+
+        if (hasOutboundReturn) {
+            const pricingChanged =
+                roundMoney(storeBasePrice) !== roundMoney(prevStoreBasePrice) ||
+                discountType !== prevDiscountType ||
+                roundMoney(discountValue) !== roundMoney(prevDiscountVal);
+            if (!isSameStoreUnit || pricingChanged) {
+                return res.status(400).send({
+                    success: false,
+                    message: "Cannot modify outbound store device or sale pricing because the linked sale already has a return."
+                });
+            }
+
+            const prevTradeInValue = roundMoney(Number(existingExchange.subtotal ?? prevFirstVariant?.purchasePrice ?? 0));
+            const prevInitialCustomerPaid = roundMoney(
+                (Array.isArray(linkedSale?.payments) ? linkedSale.payments : [])
+                    .filter((p) => !isExchangeSettlementEntry(p) && p?.method !== "Trade-In Credit")
+                    .reduce((sum, p) => sum + (Number(p?.amount) || 0), 0)
+            );
+            const prevInitialShopPayout = roundMoney(
+                (Array.isArray(existingExchange.payments) ? existingExchange.payments : [])
+                    .filter((p) => !isExchangeSettlementEntry(p) && p?.method !== "Trade-In Credit")
+                    .reduce((sum, p) => sum + (Number(p?.amount) || 0), 0)
+            );
+            const reqCustomerPaid = roundMoney(Math.max(0, Number(data.customerPaidAmount) || 0));
+            const reqShopPayout = roundMoney(Math.max(0, Number(data.shopPayoutAmount) || 0));
+
+            if (
+                tradeInValue !== prevTradeInValue ||
+                reqCustomerPaid !== prevInitialCustomerPaid ||
+                reqShopPayout !== prevInitialShopPayout
+            ) {
+                return res.status(400).send({
+                    success: false,
+                    message: "Cannot modify valuation or settlement payments because the linked outbound sale already has a processed return."
+                });
+            }
+            if (saleSettlementsChanged || purchaseSettlementsChanged) {
+                return res.status(400).send({
+                    success: false,
+                    message: "Cannot modify recorded installments because the linked outbound sale already has a processed return."
+                });
+            }
+        }
+
+        const isPendingRepair = isInboundSold ? false : Boolean(data.isPendingRepair);
+        const rawTargetResale = roundMoney(Math.max(0, Number(data.targetResalePrice) || 0));
+        const isResalePriceSet = rawTargetResale > 0;
+        const targetResalePrice = rawTargetResale > 0 ? rawTargetResale : (isPendingRepair ? 0 : tradeInValue);
+
+        if (!isInboundSold && !isPendingRepair && targetResalePrice <= 0) {
+            return res.status(400).send({
+                success: false,
+                message: "Please enter a valid Target Resale Price (> 0) for active stock."
+            });
+        }
+
+        const isBuybackOnly = !nextHasTarget;
+        const netDifference = isBuybackOnly ? roundMoney(-tradeInValue) : roundMoney(storePrice - tradeInValue);
+        const isPayOut = !isBuybackOnly && netDifference < 0;
+        const isPayIn = !isBuybackOnly && netDifference > 0;
+        const optionId = isBuybackOnly ? 4 : (netDifference === 0 ? 1 : (isPayIn ? 2 : 3));
+        const optionType = optionId === 1 ? "Exchange" : optionId === 2 ? "Pay-In" : optionId === 3 ? "Pay-Out" : "Purchase";
+
+        // Validate compatibility with already-recorded due settlements
+        if (saleSettledTotal > 0 && !isPayIn) {
+            return res.status(400).send({
+                success: false,
+                message: "Cannot switch exchange type away from Pay-In because customer due settlements have already been recorded."
+            });
+        }
+        if (saleSettledTotal > 0 && roundMoney(saleSettledTotal) > roundMoney(netDifference)) {
+            return res.status(400).send({
+                success: false,
+                message: `Already-settled customer due (৳${saleSettledTotal.toLocaleString()}) exceeds the new customer due (৳${netDifference.toLocaleString()}).`
+            });
+        }
+
+        const requiredShopCash = isBuybackOnly ? tradeInValue : (isPayOut ? roundMoney(Math.abs(netDifference)) : 0);
+        if (purchaseSettledTotal > 0 && !(isPayOut || isBuybackOnly)) {
+            return res.status(400).send({
+                success: false,
+                message: "Cannot switch exchange type because shop payout due settlements have already been recorded."
+            });
+        }
+        if (purchaseSettledTotal > 0 && roundMoney(purchaseSettledTotal) > roundMoney(requiredShopCash)) {
+            return res.status(400).send({
+                success: false,
+                message: `Already-settled shop payout (৳${purchaseSettledTotal.toLocaleString()}) exceeds the new shop payout obligation (৳${requiredShopCash.toLocaleString()}).`
+            });
         }
 
         // 2. Execute inventory reconciliation if store unit changed
         let soldImei = isSameStoreUnit ? (prevOutImeiObj || rawNextImei) : null;
-        let soldBatchCost = isSameStoreUnit
-            ? (Number(prevItem?.costPrice ?? prevItem?.totalCost ?? 0) || 0)
-            : null;
+        let soldBatchCost = null;
+        if (isSameStoreUnit) {
+            const prevSavedCost = Number(prevItem?.costPrice ?? prevItem?.totalCost);
+            if (Number.isFinite(prevSavedCost) && prevSavedCost > 0) {
+                soldBatchCost = prevSavedCost;
+            } else {
+                soldBatchCost = await resolveStoreUnitFallbackCost(
+                    purchaseCollection,
+                    sameStoreProduct,
+                    sameVariantIdx,
+                    prevOutImei1,
+                    getImeiVal
+                );
+            }
+        }
 
         if (!isSameStoreUnit) {
             if (prevHadSale) {
@@ -2727,6 +3108,9 @@ const fullUpdateExchange = async (req, res) => {
                     { _id: targetProdId },
                     { $set: { variants: updatedVariants, quantity: totalStock, updatedAt: now } }
                 );
+
+                const repairAddon = await resolveExchangeRepairAddon(purchaseCollection, storeProduct);
+                soldBatchCost = roundMoney((Number(soldBatchCost) || 0) + repairAddon);
             }
         }
 
@@ -2734,55 +3118,60 @@ const fullUpdateExchange = async (req, res) => {
         const selectedCashMethod = String(data.paymentMethod || "Cash").trim() || "Cash";
 
         const initialCustomerPaid = isPayIn
-            ? Math.min(Math.max(0, netDifference - saleSettledTotal), Math.max(0, Number(data.customerPaidAmount) || 0))
+            ? roundMoney(Math.min(Math.max(0, netDifference - saleSettledTotal), Math.max(0, Number(data.customerPaidAmount) || 0)))
             : 0;
-        let runningSaleDue = isPayIn ? Math.max(0, netDifference - initialCustomerPaid) : 0;
+        let runningSaleDue = isPayIn ? roundMoney(Math.max(0, netDifference - initialCustomerPaid)) : 0;
         const rechainedSaleSettlements = isPayIn
-            ? existingSaleSettlements.map((entry) => {
+            ? activeSaleSettlements.map((entry) => {
                 const amt = Number(entry.amount) || 0;
-                runningSaleDue = Math.max(0, runningSaleDue - amt);
+                runningSaleDue = roundMoney(Math.max(0, runningSaleDue - amt));
                 return { ...entry, remainingDue: runningSaleDue };
             })
             : [];
-        const totalCustomerPaid = initialCustomerPaid + saleSettledTotal;
-        const tradeInAppliedToSale = nextHasTarget ? Math.min(storePrice, tradeInValue) : 0;
-        const salePaidAmount = nextHasTarget ? Math.min(storePrice, tradeInAppliedToSale + totalCustomerPaid) : 0;
-        const saleDueAmount = nextHasTarget ? Math.max(0, storePrice - salePaidAmount) : 0;
-        const salePaymentStatus = saleDueAmount === 0 ? "paid" : (salePaidAmount > 0 ? "partial" : "due");
-        const salePaymentMethod = totalCustomerPaid > 0 ? `Split (Trade-In + ${selectedCashMethod})` : "Trade-In Credit";
+        const totalCustomerPaid = roundMoney(initialCustomerPaid + saleSettledTotal);
+        const tradeInAppliedToSale = nextHasTarget ? roundMoney(Math.min(storePrice, tradeInValue)) : 0;
+        const salePaidAmount = nextHasTarget ? roundMoney(Math.min(storePrice, tradeInAppliedToSale + totalCustomerPaid)) : 0;
+        const saleDueAmount = nextHasTarget ? roundMoney(Math.max(0, storePrice - salePaidAmount)) : 0;
+        const salePaymentStatus = saleDueAmount <= 0 ? "paid" : (salePaidAmount > 0 ? "partial" : "due");
+        const salePaymentMethod = totalCustomerPaid > 0
+            ? `Split (Trade-In + ${initialCustomerPaid > 0 ? selectedCashMethod : (rechainedSaleSettlements[0]?.method || selectedCashMethod)})`
+            : "Trade-In Credit";
 
         const initialShopPayout = (isPayOut || isBuybackOnly)
-            ? Math.min(Math.max(0, requiredShopCash - purchaseSettledTotal), Math.max(0, Number(data.shopPayoutAmount) || 0))
+            ? roundMoney(Math.min(Math.max(0, requiredShopCash - purchaseSettledTotal), Math.max(0, Number(data.shopPayoutAmount) || 0)))
             : 0;
-        let runningPurchaseDue = (isPayOut || isBuybackOnly) ? Math.max(0, requiredShopCash - initialShopPayout) : 0;
+        let runningPurchaseDue = (isPayOut || isBuybackOnly) ? roundMoney(Math.max(0, requiredShopCash - initialShopPayout)) : 0;
         const rechainedPurchaseSettlements = (isPayOut || isBuybackOnly)
-            ? existingPurchaseSettlements.map((entry) => {
+            ? activePurchaseSettlements.map((entry) => {
                 const amt = Number(entry.amount) || 0;
-                runningPurchaseDue = Math.max(0, runningPurchaseDue - amt);
+                runningPurchaseDue = roundMoney(Math.max(0, runningPurchaseDue - amt));
                 return { ...entry, remainingDue: runningPurchaseDue };
             })
             : [];
-        const totalShopPayout = initialShopPayout + purchaseSettledTotal;
+        const totalShopPayout = roundMoney(initialShopPayout + purchaseSettledTotal);
         const purchasePaid = isBuybackOnly
             ? totalShopPayout
-            : (isPayOut ? Math.min(tradeInValue, storePrice + totalShopPayout) : tradeInValue);
-        const purchaseDue = Math.max(0, tradeInValue - purchasePaid);
-        const purchasePaymentStatus = purchaseDue === 0 ? "paid" : (purchasePaid > 0 ? "partial" : "due");
-        const purchasePaymentMethod = isBuybackOnly
+            : (isPayOut ? roundMoney(Math.min(tradeInValue, storePrice + totalShopPayout)) : tradeInValue);
+        const purchaseDue = roundMoney(Math.max(0, tradeInValue - purchasePaid));
+        const purchasePaymentStatus = purchaseDue <= 0 ? "paid" : (purchasePaid > 0 ? "partial" : "due");
+        const resolvedPurchaseCashMethod = initialShopPayout > 0
             ? selectedCashMethod
-            : (isPayOut && totalShopPayout > 0 ? `Split (Trade-In + ${selectedCashMethod})` : "Trade-In Credit");
+            : (rechainedPurchaseSettlements[0]?.method || selectedCashMethod);
+        const purchasePaymentMethod = isBuybackOnly
+            ? (totalShopPayout > 0 ? resolvedPurchaseCashMethod : "")
+            : (isPayOut && totalShopPayout > 0 ? `Split (Trade-In + ${resolvedPurchaseCashMethod})` : "Trade-In Credit");
 
         const existingNonSettlementPurchase = (Array.isArray(existingExchange.payments) ? existingExchange.payments : [])
             .filter((p) => !isExchangeSettlementEntry(p));
         const purchasePayments = isBuybackOnly
             ? [
-                {
+                ...(initialShopPayout > 0 ? [{
                     paymentId: existingNonSettlementPurchase[0]?.paymentId || generateExchangePaymentId(),
-                    method: purchasePaymentMethod,
+                    method: selectedCashMethod,
                     amount: initialShopPayout,
                     date: existingNonSettlementPurchase[0]?.date || existingExchange.createdAt || now,
                     note: "Cash paid to customer for device buyback"
-                },
+                }] : []),
                 ...rechainedPurchaseSettlements
             ]
             : [
@@ -2853,6 +3242,14 @@ const fullUpdateExchange = async (req, res) => {
             ? data.images.filter((p) => p?.url)
             : phonePhotos.map((p) => ({ url: p.url, publicId: p.publicId || "" }));
 
+        const resolvedFullTargetImage = nextHasTarget
+            ? (
+                String(data.targetProduct?.image || "").trim() ||
+                extractProductImage(isSameStoreUnit ? sameStoreProduct : preloadedStoreProduct) ||
+                String(existingExchange.exchangeDetails?.targetProduct?.image || linkedSale?.items?.[0]?.image || "").trim()
+            )
+            : "";
+
         const normalizedTargetProduct = nextHasTarget
             ? {
                 ...data.targetProduct,
@@ -2861,7 +3258,7 @@ const fullUpdateExchange = async (req, res) => {
                 name: data.targetProduct.name || "",
                 brand: data.targetProduct.brand || "",
                 model: data.targetProduct.model || "",
-                image: data.targetProduct.image || "",
+                image: resolvedFullTargetImage,
                 variantTitle: data.targetProduct.variantTitle || "Standard",
                 mrp: storeBasePrice,
                 discountType,
@@ -2883,20 +3280,21 @@ const fullUpdateExchange = async (req, res) => {
             rawDiscount: discountValue,
             discountAmount,
             targetPrice: storePrice,
-            hasStoreDevice: nextHasTarget && storePrice > 0,
+            hasStoreDevice: nextHasTarget,
             netDifference,
             customerDue: isPayIn ? netDifference : 0,
             shopRefund: isBuybackOnly ? tradeInValue : (isPayOut ? Math.abs(netDifference) : 0)
         };
 
         // 5. Persist purchaseCollection (exchange doc)
+        const shouldSyncVariantStructure = variantSpec.hasStructuredSpecs || variantTitle === "Standard";
         const updatedPurchaseVariants = Array.isArray(existingExchange.variants) && existingExchange.variants.length > 0
             ? existingExchange.variants.map((v, idx) =>
                 idx === 0
                     ? {
                         ...v,
                         title: variantTitle,
-                        ...(variantSpec.hasStructuredSpecs ? {
+                        ...(shouldSyncVariantStructure ? {
                             combination: variantSpec.combination,
                             attributes: variantSpec.attributes
                         } : {}),
@@ -2987,7 +3385,7 @@ const fullUpdateExchange = async (req, res) => {
                     return {
                         ...v,
                         title: variantTitle,
-                        ...(variantSpec.hasStructuredSpecs ? {
+                        ...(shouldSyncVariantStructure ? {
                             combination: variantSpec.combination,
                             attributes: variantSpec.attributes
                         } : {}),
@@ -3012,7 +3410,7 @@ const fullUpdateExchange = async (req, res) => {
                         brand,
                         model,
                         category: nextCategory,
-                        ...(variantSpec.hasStructuredSpecs ? {
+                        ...(shouldSyncVariantStructure ? {
                             productType: variantSpec.productType,
                             variantTypes: variantSpec.variantTypes,
                             variantAttributes: variantSpec.variantAttributes
@@ -3067,38 +3465,56 @@ const fullUpdateExchange = async (req, res) => {
             };
 
             if (linkedSale) {
-                const netSaleRev = Math.max(0, storePrice - (Number(linkedSale.refundAmount) || 0));
-                await salesCollection.updateOne(
-                    { _id: linkedSale._id },
-                    {
-                        $set: {
-                            customer: {
-                                name: customerName,
-                                phone: customerPhone,
-                                address: customerAddress,
-                                nid: customerNid
-                            },
-                            items: [saleItemPayload],
-                            subtotal: storeBasePrice,
-                            discountType,
-                            discountValue,
-                            discountAmount,
-                            totalPayable: storePrice,
-                            totalCost: resolvedUnitCost,
-                            grossProfit: Math.round((netSaleRev - resolvedUnitCost) * 100) / 100,
-                            tradeInCredit: tradeInValue,
-                            cashPaid: totalCustomerPaid,
-                            shopPayout: totalShopPayout,
-                            tradeInDevice: tradeInDevicePayload,
-                            paymentMethod: salePaymentMethod,
-                            payments: salePayments,
-                            paidAmount: salePaidAmount,
-                            dueAmount: saleDueAmount,
-                            paymentStatus: salePaymentStatus,
-                            updatedAt: now
+                if (hasOutboundReturn) {
+                    await salesCollection.updateOne(
+                        { _id: linkedSale._id },
+                        {
+                            $set: {
+                                customer: {
+                                    name: customerName,
+                                    phone: customerPhone,
+                                    address: customerAddress,
+                                    nid: customerNid
+                                },
+                                tradeInDevice: tradeInDevicePayload,
+                                updatedAt: now
+                            }
                         }
-                    }
-                );
+                    );
+                } else {
+                    const netSaleRev = Math.max(0, storePrice - (Number(linkedSale.refundAmount) || 0));
+                    await salesCollection.updateOne(
+                        { _id: linkedSale._id },
+                        {
+                            $set: {
+                                customer: {
+                                    name: customerName,
+                                    phone: customerPhone,
+                                    address: customerAddress,
+                                    nid: customerNid
+                                },
+                                items: [saleItemPayload],
+                                subtotal: storeBasePrice,
+                                discountType,
+                                discountValue,
+                                discountAmount,
+                                totalPayable: storePrice,
+                                totalCost: resolvedUnitCost,
+                                grossProfit: roundMoney(netSaleRev - resolvedUnitCost),
+                                tradeInCredit: tradeInValue,
+                                cashPaid: totalCustomerPaid,
+                                shopPayout: totalShopPayout,
+                                tradeInDevice: tradeInDevicePayload,
+                                paymentMethod: salePaymentMethod,
+                                payments: salePayments,
+                                paidAmount: salePaidAmount,
+                                dueAmount: saleDueAmount,
+                                paymentStatus: salePaymentStatus,
+                                updatedAt: now
+                            }
+                        }
+                    );
+                }
             } else {
                 saleInvoiceNo = generateExchangeCode("IN");
                 while (await salesCollection.findOne({ invoiceNo: saleInvoiceNo }, { projection: { _id: 1 } })) {
@@ -3189,17 +3605,9 @@ const deleteExchange = async (req, res) => {
             ? new ObjectId(existingExchange.productId)
             : null;
 
-        // 1. Block deletion if the inbound trade-in phone was already resold in another sale
+        // 1. Block deletion if the inbound trade-in phone was already resold in another active sale
         if (inboundProductId) {
-            const resaleDoc = await salesCollection.findOne(
-                {
-                    $or: [
-                        { "items.productId": inboundProductId },
-                        { "items.productId": inboundProductId.toString() }
-                    ]
-                },
-                { projection: { invoiceNo: 1 } }
-            );
+            const resaleDoc = await findActiveInboundResale(salesCollection, inboundProductId);
             if (resaleDoc) {
                 return res.status(400).send({
                     success: false,

@@ -2,8 +2,146 @@ const { ObjectId } = require('mongodb');
 const crypto = require('crypto');
 const { getCollections } = require('../../config/db');
 
+const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
+
+async function enrichSalesWithProfit(salesList, productCollection, purchaseCollection) {
+    const list = Array.isArray(salesList) ? salesList : [];
+    const profitMap = new Map();
+    if (list.length === 0) {
+        return { profitMap, totalCost: 0, totalProfit: 0 };
+    }
+
+    const hasSavedUnitCost = (it) =>
+        it && it.costPrice !== undefined && it.costPrice !== null && Number.isFinite(Number(it.costPrice));
+    const hasSavedTotalCost = (it) =>
+        it && it.totalCost !== undefined && it.totalCost !== null && Number.isFinite(Number(it.totalCost));
+
+    const missingProdIds = [
+        ...new Set(
+            list
+                .flatMap((s) => (Array.isArray(s?.items) ? s.items : []))
+                .filter((it) => it && !hasSavedUnitCost(it) && !hasSavedTotalCost(it) && it.productId && ObjectId.isValid(it.productId))
+                .map((it) => it.productId.toString())
+        )
+    ].map((id) => new ObjectId(id));
+
+    const fallbackProductMap = new Map();
+    const fallbackExchangeRepairMap = new Map();
+
+    if (missingProdIds.length > 0) {
+        const missingProds = await productCollection
+            .find(
+                { _id: { $in: missingProdIds } },
+                { projection: { variants: 1, isExchange: 1, exchangeNo: 1 } }
+            )
+            .toArray();
+        for (const p of missingProds) {
+            fallbackProductMap.set(p._id.toString(), p);
+        }
+
+        const exNos = [
+            ...new Set(
+                missingProds
+                    .filter((p) => p.isExchange && p.exchangeNo)
+                    .map((p) => p.exchangeNo)
+            )
+        ];
+        if (exNos.length > 0) {
+            const exPurchases = await purchaseCollection
+                .find(
+                    { exchangeNo: { $in: exNos } },
+                    { projection: { exchangeNo: 1, extraCost: 1 } }
+                )
+                .toArray();
+            for (const ep of exPurchases) {
+                if (ep?.exchangeNo) {
+                    fallbackExchangeRepairMap.set(ep.exchangeNo, Number(ep.extraCost) || 0);
+                }
+            }
+        }
+    }
+
+    const getImeiStr = (im) =>
+        typeof im === 'object' && im !== null ? String(im.imei1 || im.imei || '').trim().toLowerCase() : String(im || '').trim().toLowerCase();
+
+    const resolveItemCost = (item) => {
+        const origQty = Math.max(1, Number(item?.quantity) || 1);
+        const returnedQty = Math.max(0, Number(item?.returnedQuantity) || 0);
+        const effectiveQty = Math.max(0, origQty - returnedQty);
+        if (effectiveQty === 0) return 0;
+
+        if (hasSavedUnitCost(item)) {
+            return Number(item.costPrice) * effectiveQty;
+        }
+        if (hasSavedTotalCost(item)) {
+            return (Number(item.totalCost) / origQty) * effectiveQty;
+        }
+
+        if (!item?.productId) return 0;
+        const prod = fallbackProductMap.get(item.productId.toString());
+        if (!prod || !Array.isArray(prod.variants) || prod.variants.length === 0) return 0;
+
+        const sVarId = String(item.variantId || '').trim();
+        const sBarcode = String(item.barcode || '').trim().toLowerCase();
+        const sTitle = String(item.variantTitle || '').trim().toLowerCase();
+
+        const matchedVariant =
+            prod.variants.find((v) => sVarId && String(v.variantId || '').trim() === sVarId) ||
+            prod.variants.find((v) => sBarcode && String(v.barcode || '').trim().toLowerCase() === sBarcode) ||
+            prod.variants.find((v) => sTitle && String(v.title || '').trim().toLowerCase() === sTitle) ||
+            prod.variants[0];
+
+        const batches = Array.isArray(matchedVariant?.batches) ? matchedVariant.batches : [];
+        const itemImeis = Array.isArray(item.imeis) ? item.imeis.map(getImeiStr).filter(Boolean) : [];
+
+        let unitCost = 0;
+        if (itemImeis.length > 0 && batches.length > 0) {
+            const matchedBatch = batches.find(
+                (b) => Array.isArray(b.imeis) && b.imeis.some((bi) => itemImeis.includes(getImeiStr(bi)))
+            );
+            if (matchedBatch && Number(matchedBatch.purchasePrice) > 0) {
+                unitCost = Number(matchedBatch.purchasePrice);
+            }
+        }
+        if (unitCost === 0) {
+            const firstPositiveBatch = batches.find((b) => (Number(b.purchasePrice) || 0) > 0);
+            unitCost = Number(firstPositiveBatch?.purchasePrice ?? matchedVariant?.purchasePrice ?? 0) || 0;
+        }
+
+        if (prod.isExchange && prod.exchangeNo) {
+            unitCost += fallbackExchangeRepairMap.get(prod.exchangeNo) || 0;
+        }
+
+        return unitCost * effectiveQty;
+    };
+
+    let totalCost = 0;
+    let totalProfit = 0;
+
+    for (const sale of list) {
+        const netRevenue = Math.max(
+            0,
+            (Number(sale?.totalPayable) || 0) -
+                (Number(sale?.deliveryFee) || 0) -
+                (Number(sale?.refundAmount) || 0)
+        );
+        const items = Array.isArray(sale?.items) ? sale.items : [];
+        const saleCost = round2(items.reduce((sum, it) => sum + resolveItemCost(it), 0));
+        const saleProfit = round2(netRevenue - saleCost);
+
+        totalCost = round2(totalCost + saleCost);
+        totalProfit = round2(totalProfit + saleProfit);
+
+        if (sale?._id) {
+            profitMap.set(sale._id.toString(), { totalCost: saleCost, grossProfit: saleProfit });
+        }
+    }
+
+    return { profitMap, totalCost, totalProfit };
+}
+
 const getSalesReport = async (req, res) => {
-    const { salesCollection } = getCollections();
+    const { salesCollection, productCollection, purchaseCollection } = getCollections();
 
     try {
         const {
@@ -158,6 +296,19 @@ const getSalesReport = async (req, res) => {
                         { $sort: { [sortField]: sortDirection } },
                         { $skip: skipNum },
                         { $limit: limitNum }
+                    ],
+                    profitRows: [
+                        {
+                            $project: {
+                                _id: 1,
+                                totalPayable: { $ifNull: ["$totalPayable", 0] },
+                                deliveryFee: { $ifNull: ["$deliveryFee", 0] },
+                                refundAmount: { $ifNull: ["$refundAmount", 0] },
+                                totalCost: 1,
+                                grossProfit: 1,
+                                items: { $ifNull: ["$items", []] }
+                            }
+                        }
                     ]
                 }
             }
@@ -180,12 +331,30 @@ const getSalesReport = async (req, res) => {
             }
         ];
 
-        const [facetResult, overallResult] = await Promise.all([
+        const [facetResult, overallResult, overallProfitRows] = await Promise.all([
             salesCollection.aggregate(pipeline).toArray(),
-            salesCollection.aggregate(overallPipeline).toArray()
+            salesCollection.aggregate(overallPipeline).toArray(),
+            hasActiveFilters
+                ? salesCollection
+                    .find(
+                        {},
+                        {
+                            projection: {
+                                _id: 1,
+                                totalPayable: 1,
+                                deliveryFee: 1,
+                                refundAmount: 1,
+                                totalCost: 1,
+                                grossProfit: 1,
+                                items: 1
+                            }
+                        }
+                    )
+                    .toArray()
+                : Promise.resolve(null)
         ]);
 
-        const facetData = facetResult[0] || { summary: [], sales: [] };
+        const facetData = facetResult[0] || { summary: [], sales: [], profitRows: [] };
         const defaultSummary = {
             totalRevenue: 0,
             totalCollection: 0,
@@ -194,18 +363,54 @@ const getSalesReport = async (req, res) => {
             totalDiscount: 0,
             totalDeliveryFee: 0,
             totalItemsSold: 0,
-            totalOrders: 0
+            totalOrders: 0,
+            totalCost: 0,
+            totalProfit: 0,
+            profitMargin: 0
         };
 
-        const filteredStats = facetData.summary[0] || defaultSummary;
-        const overallStats = overallResult[0] || defaultSummary;
+        const filteredProfitRows = facetData.profitRows || [];
+        const [filteredProfitTotals, overallProfitTotals] = await Promise.all([
+            enrichSalesWithProfit(filteredProfitRows, productCollection, purchaseCollection),
+            hasActiveFilters
+                ? enrichSalesWithProfit(overallProfitRows || [], productCollection, purchaseCollection)
+                : Promise.resolve(null)
+        ]);
+
+        const rawFilteredStats = facetData.summary[0] || defaultSummary;
+        const filteredStats = {
+            ...rawFilteredStats,
+            totalCost: filteredProfitTotals.totalCost,
+            totalProfit: filteredProfitTotals.totalProfit,
+            profitMargin:
+                rawFilteredStats.totalRevenue > 0
+                    ? Math.round((filteredProfitTotals.totalProfit / rawFilteredStats.totalRevenue) * 1000) / 10
+                    : 0
+        };
+
+        const rawOverallStats = overallResult[0] || defaultSummary;
+        const resolvedOverallTotals = hasActiveFilters ? overallProfitTotals : filteredProfitTotals;
+        const overallStats = {
+            ...rawOverallStats,
+            totalCost: resolvedOverallTotals.totalCost,
+            totalProfit: resolvedOverallTotals.totalProfit,
+            profitMargin:
+                rawOverallStats.totalRevenue > 0
+                    ? Math.round((resolvedOverallTotals.totalProfit / rawOverallStats.totalRevenue) * 1000) / 10
+                    : 0
+        };
+
+        const enrichedSales = (facetData.sales || []).map((sale) => {
+            const pInfo = sale?._id ? filteredProfitTotals.profitMap.get(sale._id.toString()) : null;
+            return pInfo ? { ...sale, totalCost: pInfo.totalCost, grossProfit: pInfo.grossProfit } : sale;
+        });
 
         const totalOrdersCount = filteredStats.totalOrders;
         const totalPages = Math.ceil(totalOrdersCount / limitNum) || 1;
 
         res.send({
             success: true,
-            sales: facetData.sales,
+            sales: enrichedSales,
             filteredStats,
             overallStats,
             pagination: {
@@ -225,7 +430,7 @@ const getSalesReport = async (req, res) => {
 };
 
 const getSaleById = async (req, res) => {
-    const { salesCollection } = getCollections();
+    const { salesCollection, productCollection, purchaseCollection } = getCollections();
 
     try {
         const { id } = req.params;
@@ -239,7 +444,8 @@ const getSaleById = async (req, res) => {
         if (!sale) {
             return res.status(404).send({ message: "Sale record not found" });
         }
-        res.send(sale);
+        const { totalCost, totalProfit } = await enrichSalesWithProfit([sale], productCollection, purchaseCollection);
+        res.send({ ...sale, totalCost, grossProfit: totalProfit });
     } catch (err) {
         console.error("Error fetching sale details:", err);
         res.status(500).send({ message: "Failed to fetch sale details" });

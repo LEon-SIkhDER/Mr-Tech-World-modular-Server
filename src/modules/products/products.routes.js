@@ -10,6 +10,7 @@ const {
     redirectProductCombinations,
     createProduct,
     updateProductStatus,
+    updateProduct,
     deleteProduct
 } = require('./products.controller');
 
@@ -25,6 +26,8 @@ router.get("/product/:id/combinations", getProductCombinations);
 router.get("/products/:id/combinations", redirectProductCombinations);
 router.post("/product", createProduct);
 router.patch("/product/:id/status", updateProductStatus);
+router.patch("/products/:id", updateProduct);
+router.patch("/product/:id", updateProduct);
 router.delete("/product/:id", deleteProduct);
 
 module.exports = router;

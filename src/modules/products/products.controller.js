@@ -780,6 +780,7 @@ const getProductById = async (req, res) => {
                                                 }
                                             },
                                             in: {
+                                                variantId: { $ifNull: ["$$v.variantId", ""] },
                                                 title: { $ifNull: ["$$v.title", "Standard"] },
                                                 combination: { $ifNull: ["$$v.combination", []] },
                                                 attributes: { $ifNull: ["$$v.attributes", []] },
@@ -1242,6 +1243,435 @@ const updateProductStatus = async (req, res) => {
     }
 };
 
+ const updateProduct = async (req, res) => {
+    const { productCollection, purchaseCollection, salesCollection } = getCollections();
+
+    try {
+        const { id } = req.params;
+        if (!ObjectId.isValid(id)) {
+            return res.status(400).send({ message: "Invalid product ID format" });
+        }
+
+        const productObjectId = new ObjectId(id);
+        const existingProduct = await productCollection.findOne({ _id: productObjectId });
+        if (!existingProduct) {
+            return res.status(404).send({ message: "Product not found" });
+        }
+
+        if (existingProduct.isExchange === true) {
+            return res.status(400).send({
+                message: "Exchange trade-in products cannot be updated via PATCH /products/:id. Use PATCH /exchanges/:id or PUT /exchanges/:id/full instead."
+            });
+        }
+
+        const data = req.body || {};
+        if (data.isExchange === true) {
+            return res.status(400).send({
+                message: "Cannot convert a catalog product into an exchange product via PATCH /products/:id."
+            });
+        }
+
+        const calcTotalProductStock = (variants) =>
+            (Array.isArray(variants) ? variants : []).reduce((sum, v) => sum + (Number(v.quantity) || 0), 0);
+
+        const variantHasInventory = (v) => {
+            if ((Number(v?.quantity) || 0) > 0) return true;
+            if (Array.isArray(v?.batches) && v.batches.length > 0) return true;
+            if (Array.isArray(v?.imeis) && v.imeis.length > 0) return true;
+            return false;
+        };
+
+        const productHasActiveImeis = (variants) => {
+            for (const v of Array.isArray(variants) ? variants : []) {
+                if (Array.isArray(v?.imeis) && v.imeis.length > 0) return true;
+                if (Array.isArray(v?.batches)) {
+                    for (const b of v.batches) {
+                        if (Array.isArray(b?.imeis) && b.imeis.length > 0) return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        const normalizeVariantAttributes = (rawAttrs) => {
+            if (!Array.isArray(rawAttrs) || rawAttrs.length === 0) {
+                return { error: "Variable product requires at least one variant attribute." };
+            }
+            const seenNames = new Set();
+            const attributes = [];
+            const types = [];
+
+            for (let i = 0; i < rawAttrs.length; i++) {
+                const attr = rawAttrs[i];
+                const trimmedName = typeof attr?.name === "string" ? attr.name.trim() : "";
+                if (!trimmedName) {
+                    return { error: `Variant attribute name cannot be empty (Attribute #${i + 1}).` };
+                }
+                const lowerName = trimmedName.toLowerCase();
+                if (seenNames.has(lowerName)) {
+                    return { error: `Duplicate variant attribute name "${trimmedName}".` };
+                }
+                seenNames.add(lowerName);
+
+                const rawValues = Array.isArray(attr?.values)
+                    ? attr.values
+                    : (Array.isArray(attr?.value) ? attr.value : []);
+                const seenVals = new Set();
+                const cleanValues = [];
+                for (const val of rawValues) {
+                    const trimmedVal = String(val ?? "").trim();
+                    if (!trimmedVal) continue;
+                    const lowerVal = trimmedVal.toLowerCase();
+                    if (!seenVals.has(lowerVal)) {
+                        seenVals.add(lowerVal);
+                        cleanValues.push(trimmedVal);
+                    }
+                }
+                if (cleanValues.length === 0) {
+                    return { error: `Please provide at least one value for variant attribute "${trimmedName}".` };
+                }
+                attributes.push({ name: trimmedName, values: cleanValues });
+                types.push(trimmedName);
+            }
+
+            return { attributes, types };
+        };
+
+        const updatedFields = {};
+        const existingVariants = Array.isArray(existingProduct.variants) ? existingProduct.variants : [];
+
+        // 1. General Catalog Fields
+        if (data.name !== undefined) {
+            const trimmedName = typeof data.name === "string" ? data.name.trim() : "";
+            if (!trimmedName) {
+                return res.status(400).send({ message: "Product name cannot be empty" });
+            }
+            updatedFields.name = trimmedName;
+        }
+
+        if (data.category !== undefined) {
+            if (data.category === null || (typeof data.category === "string" && !data.category.trim())) {
+                return res.status(400).send({ message: "Product category cannot be empty" });
+            }
+            updatedFields.category = typeof data.category === "string" ? data.category.trim() : data.category;
+        }
+
+        if (data.brand !== undefined) {
+            updatedFields.brand = typeof data.brand === "string" ? data.brand.trim() : data.brand;
+        }
+
+        if (data.model !== undefined) {
+            updatedFields.model = typeof data.model === "string" ? data.model.trim() : data.model;
+        }
+
+        if (data.description !== undefined) {
+            updatedFields.description = typeof data.description === "string" ? data.description.trim() : data.description;
+        }
+
+        if (data.notes !== undefined) {
+            updatedFields.notes = typeof data.notes === "string" ? data.notes.trim() : data.notes;
+        }
+
+        if (data.status !== undefined) {
+            const normalizedStatus = typeof data.status === "string" ? data.status.trim().toLowerCase() : "";
+            if (normalizedStatus !== "active" && normalizedStatus !== "inactive") {
+                return res.status(400).send({ message: 'Status must be "active" or "inactive"' });
+            }
+            updatedFields.status = normalizedStatus;
+        }
+
+        if (data.warranty !== undefined) {
+            if (data.warranty === "" || data.warranty === null) {
+                updatedFields.warranty = 0;
+            } else {
+                const parsedWarranty = Number(data.warranty);
+                if (!Number.isFinite(parsedWarranty) || parsedWarranty < 0) {
+                    return res.status(400).send({ message: "Warranty must be a non-negative number" });
+                }
+                updatedFields.warranty = parsedWarranty;
+            }
+        }
+
+        if (data.hasImei !== undefined) {
+            const nextHasImei = Boolean(data.hasImei);
+            if (nextHasImei === false && productHasActiveImeis(existingVariants)) {
+                return res.status(400).send({
+                    message: "Cannot disable IMEI tracking while this product has active IMEI units in stock."
+                });
+            }
+            updatedFields.hasImei = nextHasImei;
+        }
+
+        if (data.images !== undefined) {
+            if (!Array.isArray(data.images)) {
+                return res.status(400).send({ message: "Images must be an array" });
+            }
+            const normalizedImages = data.images
+                .map((img) => {
+                    if (typeof img === "string") {
+                        const trimmed = img.trim();
+                        return trimmed ? { url: trimmed } : null;
+                    }
+                    if (img && typeof img === "object" && typeof img.url === "string") {
+                        const trimmed = img.url.trim();
+                        return trimmed ? { ...img, url: trimmed } : null;
+                    }
+                    return null;
+                })
+                .filter(Boolean);
+            updatedFields.images = normalizedImages;
+            updatedFields.image = normalizedImages[0]?.url || "";
+        }
+
+        // 2. productType, variantAttributes & variantTypes
+        const existingProductType = existingProduct.productType === "variable" ? "variable" : "simple";
+        let normalizedProductType = existingProductType;
+        if (data.productType !== undefined) {
+            normalizedProductType = typeof data.productType === "string" ? data.productType.trim().toLowerCase() : "";
+            if (normalizedProductType !== "simple" && normalizedProductType !== "variable") {
+                return res.status(400).send({ message: 'productType must be "simple" or "variable"' });
+            }
+        }
+
+        const effectiveProductType = data.productType !== undefined ? normalizedProductType : existingProductType;
+        const productTypeChanged = effectiveProductType !== existingProductType;
+
+        if (productTypeChanged) {
+            const hasStockOrBatches = existingVariants.some(variantHasInventory);
+            const [hasPurchases, hasSales] = await Promise.all([
+                purchaseCollection.findOne({ $or: [{ productId: id }, { productId: productObjectId }] }),
+                salesCollection.findOne({ $or: [{ "items.productId": id }, { "items.productId": productObjectId }] })
+            ]);
+            if (hasStockOrBatches || hasPurchases || hasSales) {
+                return res.status(400).send({
+                    message: "Cannot change productType because this product already has stock, purchase, or sales history."
+                });
+            }
+            updatedFields.productType = effectiveProductType;
+        }
+
+        if (effectiveProductType === "variable") {
+            if (data.variantAttributes !== undefined || productTypeChanged) {
+                const sourceAttrs = data.variantAttributes !== undefined
+                    ? data.variantAttributes
+                    : existingProduct.variantAttributes;
+                const normalized = normalizeVariantAttributes(sourceAttrs);
+                if (normalized.error) {
+                    return res.status(400).send({ message: normalized.error });
+                }
+                updatedFields.variantAttributes = normalized.attributes;
+                updatedFields.variantTypes = normalized.types;
+            } else if (data.variantTypes !== undefined) {
+                updatedFields.variantTypes = Array.isArray(data.variantTypes)
+                    ? data.variantTypes.map((t) => String(t ?? "").trim()).filter(Boolean)
+                    : [];
+            }
+
+            if (productTypeChanged && data.variants === undefined) {
+                updatedFields.variants = [];
+                updatedFields.quantity = 0;
+            }
+        } else {
+            if (productTypeChanged || data.variantAttributes !== undefined || data.variantTypes !== undefined) {
+                updatedFields.variantTypes = [];
+                updatedFields.variantAttributes = [];
+            }
+            if (productTypeChanged && data.variants === undefined) {
+                const standardVariantId = await generateVariantId();
+                updatedFields.variants = [
+                    {
+                        variantId: standardVariantId,
+                        title: "Standard",
+                        combination: [],
+                        attributes: [],
+                        barcode: "",
+                        retailPrice: 0,
+                        mrp: 0,
+                        quantity: 0,
+                        batches: [],
+                        imeis: [],
+                        createdAt: new Date(),
+                        updatedAt: new Date()
+                    }
+                ];
+                updatedFields.quantity = 0;
+            }
+        }
+
+        // 3. Safe variants update (preserves stock, batches, IMEIs, and variantIds)
+        if (data.variants !== undefined) {
+            if (!Array.isArray(data.variants)) {
+                return res.status(400).send({ message: "Variants must be an array" });
+            }
+
+            const matchedExistingIndices = new Set();
+            const assignedVariantIds = new Set(
+                existingVariants.map((v) => v.variantId).filter(Boolean)
+            );
+            const seenIncomingIds = new Set();
+            const now = new Date();
+
+            const findMatchingExistingIndex = (incoming) => {
+                if (effectiveProductType === "simple" && existingVariants.length === 1 && !matchedExistingIndices.has(0)) {
+                    return 0;
+                }
+                const inId = (incoming?.variantId || "").trim();
+                if (inId) {
+                    const idx = existingVariants.findIndex(
+                        (ev, i) => !matchedExistingIndices.has(i) && (ev.variantId || "").trim() === inId
+                    );
+                    if (idx !== -1) return idx;
+                }
+                const inTitle = (incoming?.title || "").trim().toLowerCase();
+                if (inTitle) {
+                    const idx = existingVariants.findIndex(
+                        (ev, i) => !matchedExistingIndices.has(i) && (ev.title || "").trim().toLowerCase() === inTitle
+                    );
+                    if (idx !== -1) return idx;
+                }
+                const inBarcode = (incoming?.barcode || "").trim().toLowerCase();
+                if (inBarcode) {
+                    const idx = existingVariants.findIndex(
+                        (ev, i) => !matchedExistingIndices.has(i) && (ev.barcode || "").trim().toLowerCase() === inBarcode
+                    );
+                    if (idx !== -1) return idx;
+                }
+                return -1;
+            };
+
+            const nextVariants = [];
+            for (const incoming of data.variants) {
+                if (!incoming || typeof incoming !== "object") {
+                    return res.status(400).send({ message: "Each variant entry must be an object" });
+                }
+
+                // Validate numeric pricing fields if provided
+                let parsedRetailPrice;
+                if (incoming.retailPrice !== undefined && incoming.retailPrice !== "") {
+                    parsedRetailPrice = Number(incoming.retailPrice);
+                    if (!Number.isFinite(parsedRetailPrice) || parsedRetailPrice < 0) {
+                        return res.status(400).send({
+                            message: `Invalid retailPrice for variant "${incoming.title || incoming.variantId || "variant"}"`
+                        });
+                    }
+                }
+
+                let parsedMrp;
+                if (incoming.mrp !== undefined && incoming.mrp !== "") {
+                    parsedMrp = Number(incoming.mrp);
+                    if (!Number.isFinite(parsedMrp) || parsedMrp < 0) {
+                        return res.status(400).send({
+                            message: `Invalid mrp for variant "${incoming.title || incoming.variantId || "variant"}"`
+                        });
+                    }
+                }
+
+                const matchIdx = findMatchingExistingIndex(incoming);
+                if (matchIdx !== -1) {
+                    matchedExistingIndices.add(matchIdx);
+                    const ev = existingVariants[matchIdx];
+                    const resolvedVariantId = ev.variantId || await generateVariantId(assignedVariantIds);
+                    assignedVariantIds.add(resolvedVariantId);
+                    seenIncomingIds.add(resolvedVariantId);
+
+                    nextVariants.push({
+                        ...ev,
+                        variantId: resolvedVariantId,
+                        title: incoming.title !== undefined
+                            ? (typeof incoming.title === "string" ? incoming.title.trim() : incoming.title)
+                            : ev.title,
+                        combination: incoming.combination !== undefined
+                            ? (Array.isArray(incoming.combination) ? incoming.combination : [])
+                            : (Array.isArray(ev.combination) ? ev.combination : []),
+                        attributes: incoming.attributes !== undefined
+                            ? (Array.isArray(incoming.attributes) ? incoming.attributes : [])
+                            : (Array.isArray(ev.attributes) ? ev.attributes : []),
+                        barcode: incoming.barcode !== undefined
+                            ? (typeof incoming.barcode === "string" ? incoming.barcode.trim() : String(incoming.barcode ?? ""))
+                            : (ev.barcode || ""),
+                        retailPrice: parsedRetailPrice !== undefined ? parsedRetailPrice : (Number(ev.retailPrice) || 0),
+                        mrp: parsedMrp !== undefined ? parsedMrp : (Number(ev.mrp) || 0),
+                        quantity: Number(ev.quantity) || 0,
+                        batches: Array.isArray(ev.batches) ? ev.batches : [],
+                        imeis: Array.isArray(ev.imeis) ? ev.imeis : [],
+                        createdAt: ev.createdAt || now,
+                        updatedAt: now
+                    });
+                } else {
+                    const providedId = typeof incoming.variantId === "string" ? incoming.variantId.trim() : "";
+                    if (providedId && seenIncomingIds.has(providedId)) {
+                        return res.status(400).send({ message: `Duplicate variantId "${providedId}" in variants payload` });
+                    }
+                    const newVariantId = providedId || await generateVariantId(assignedVariantIds);
+                    assignedVariantIds.add(newVariantId);
+                    seenIncomingIds.add(newVariantId);
+
+                    nextVariants.push({
+                        variantId: newVariantId,
+                        title: typeof incoming.title === "string"
+                            ? incoming.title.trim()
+                            : (effectiveProductType === "simple" ? "Standard" : ""),
+                        combination: Array.isArray(incoming.combination) ? incoming.combination : [],
+                        attributes: Array.isArray(incoming.attributes) ? incoming.attributes : [],
+                        barcode: typeof incoming.barcode === "string" ? incoming.barcode.trim() : String(incoming.barcode ?? ""),
+                        retailPrice: parsedRetailPrice !== undefined ? parsedRetailPrice : 0,
+                        mrp: parsedMrp !== undefined ? parsedMrp : 0,
+                        quantity: 0,
+                        batches: [],
+                        imeis: [],
+                        createdAt: now,
+                        updatedAt: now
+                    });
+                }
+            }
+
+            // Guard against removing variants that still have inventory/batch/IMEI history
+            for (let i = 0; i < existingVariants.length; i++) {
+                if (matchedExistingIndices.has(i)) continue;
+                const removedVar = existingVariants[i];
+                if (variantHasInventory(removedVar)) {
+                    return res.status(400).send({
+                        message: `Cannot remove variant "${removedVar.title || removedVar.variantId || "variant"}" because it has existing stock or batch history.`
+                    });
+                }
+            }
+
+            updatedFields.variants = nextVariants;
+            updatedFields.quantity = calcTotalProductStock(nextVariants);
+        }
+
+        // 4. Persist, Sync Cross-Collection Name & Respond
+        updatedFields.updatedAt = new Date();
+        await productCollection.updateOne(
+            { _id: productObjectId },
+            { $set: updatedFields }
+        );
+
+        if (updatedFields.name && existingProduct.name && existingProduct.name !== updatedFields.name) {
+            await purchaseCollection.updateMany(
+                {
+                    isExchange: { $ne: true },
+                    $or: [{ productId: id }, { productId: productObjectId }]
+                },
+                { $set: { productName: updatedFields.name } }
+            ).catch(err => console.error("Error syncing purchase productName references:", err));
+        }
+
+        const updatedProduct = await productCollection.findOne({ _id: productObjectId });
+        res.send({
+            success: true,
+            message: "Product updated successfully",
+            product: updatedProduct
+        });
+    } catch (err) {
+        if (err && err.code === 11000) {
+            return res.status(409).send({ message: "Duplicate variantId detected" });
+        }
+        console.error("Error updating product:", err);
+        res.status(500).send({ message: "Failed to update product", error: err.message });
+    }
+};
+
 const deleteProduct = async (req, res) => {
     const { productCollection, purchaseCollection, salesCollection } = getCollections();
 
@@ -1296,5 +1726,6 @@ module.exports = {
     redirectProductCombinations,
     createProduct,
     updateProductStatus,
+    updateProduct,
     deleteProduct
 };

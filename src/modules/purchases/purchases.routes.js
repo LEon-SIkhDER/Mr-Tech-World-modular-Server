@@ -6,13 +6,24 @@ const {
     createPurchase,
     updatePurchase
 } = require('./purchases.controller');
+const {
+    getReturnablePurchases,
+    createPurchaseReturn,
+    getPurchaseReturns,
+    getPurchaseReturnById
+} = require('./purchaseReturns.controller');
 
 const router = express.Router();
 
 router.get("/purchases", getPurchases);
+router.get("/purchases/returnable", getReturnablePurchases);
 router.get("/purchases/:id", getPurchaseById);
 router.delete("/purchase/:id", deletePurchase);
 router.post("/purchase", createPurchase);
 router.patch("/purchases/:id", updatePurchase);
+
+router.get("/purchase-returns", getPurchaseReturns);
+router.get("/purchase-returns/:id", getPurchaseReturnById);
+router.post("/purchase-returns", createPurchaseReturn);
 
 module.exports = router;

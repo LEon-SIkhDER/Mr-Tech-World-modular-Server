@@ -596,8 +596,12 @@ const createPurchase = async (req, res) => {
         const paidAmount = data.paidAmount !== undefined && data.paidAmount !== ''
             ? Math.max(0, Number(data.paidAmount))
             : totalCost;
-        const dueAmount = Math.max(0, totalCost - paidAmount);
-        const paymentStatus = data.paymentStatus || (dueAmount === 0 ? "paid" : (paidAmount > 0 ? "partial" : "due"));
+        const existingRefundAmount = Number(existingPurchase.refundAmount) || 0;
+        const existingCashRefunded = Number(existingPurchase.cashRefunded) || 0;
+        const effectiveNetCost = Math.max(0, totalCost - existingRefundAmount);
+        const effectiveNetPaid = Math.max(0, paidAmount - existingCashRefunded);
+        const dueAmount = Math.round(Math.max(0, effectiveNetCost - effectiveNetPaid) * 100) / 100;
+        const paymentStatus = dueAmount <= 0 ? "paid" : (paidAmount > 0 ? "partial" : "due");
         const paymentMethod = data.paymentMethod || (purchaseType === "exchange" ? "Trade-In Credit" : "Cash");
 
         const localPaymentIds = new Set();
@@ -1289,8 +1293,11 @@ const updatePurchase = async (req, res) => {
                                 const newQty = Number(incoming.quantity) || 0;
 
                                 if (variantsProvided && newQty < soldQty) {
+                                    const lockedLabel = Number(oldVar?.returnedQuantity) > 0
+                                        ? "already sold or returned"
+                                        : "already sold";
                                     return res.status(400).send({
-                                        message: `Quantity for "${incoming.title || "variant"}" cannot be less than ${soldQty} (already sold).`
+                                        message: `Quantity for "${incoming.title || "variant"}" cannot be less than ${soldQty} (${lockedLabel}).`
                                     });
                                 }
 
@@ -1560,8 +1567,12 @@ const updatePurchase = async (req, res) => {
                 ? payments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0)
                 : (Number(existingPurchase.paidAmount) || 0));
 
-        const dueAmount = Math.max(0, totalCost - paidAmount);
-        const paymentStatus = data.paymentStatus || (dueAmount === 0 ? "paid" : (paidAmount > 0 ? "partial" : "due"));
+        const existingRefundAmount = Number(existingPurchase.refundAmount) || 0;
+        const existingCashRefunded = Number(existingPurchase.cashRefunded) || 0;
+        const effectiveNetCost = Math.max(0, totalCost - existingRefundAmount);
+        const effectiveNetPaid = Math.max(0, paidAmount - existingCashRefunded);
+        const dueAmount = Math.round(Math.max(0, effectiveNetCost - effectiveNetPaid) * 100) / 100;
+        const paymentStatus = dueAmount <= 0 ? "paid" : (paidAmount > 0 ? "partial" : "due");
 
         updatedFields.paymentMethod = paymentMethod;
         updatedFields.payments = payments;

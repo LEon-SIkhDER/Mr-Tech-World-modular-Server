@@ -48,7 +48,31 @@ async function generatePaymentId(localExistingIds = new Set()) {
     }
 }
 
+// Helper to generate a collision-free 5-character cryptographic alphanumeric Return No (e.g. RET-7K9PX)
+async function generateReturnNo(localExistingIds = new Set()) {
+    const { purchaseReturnCollection } = getCollections();
+    const chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    while (true) {
+        let code = '';
+        for (let i = 0; i < 5; i++) {
+            code += chars[crypto.randomInt(0, chars.length)];
+        }
+        const candidateId = `RET-${code}`;
+        if (localExistingIds.has(candidateId)) continue;
+
+        const existing = await purchaseReturnCollection.findOne(
+            { returnNo: candidateId },
+            { projection: { _id: 1 } }
+        );
+        if (!existing) {
+            localExistingIds.add(candidateId);
+            return candidateId;
+        }
+    }
+}
+
 module.exports = {
     generateVariantId,
-    generatePaymentId
+    generatePaymentId,
+    generateReturnNo
 };

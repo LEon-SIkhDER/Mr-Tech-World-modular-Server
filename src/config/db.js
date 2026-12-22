@@ -22,6 +22,7 @@ function getCollections() {
             categoryCollection: db.collection("categories"),
             productCollection: db.collection("products"),
             purchaseCollection: db.collection("purchases"),
+            purchaseReturnCollection: db.collection("purchaseReturns"),
             supplierCollection: db.collection("suppliers"),
             salesCollection: db.collection('sales')
         };

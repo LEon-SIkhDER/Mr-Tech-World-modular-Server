@@ -2,6 +2,7 @@ function ensureIndexes({
     categoryCollection,
     productCollection,
     purchaseCollection,
+    purchaseReturnCollection,
     supplierCollection,
     salesCollection
 }) {
@@ -48,6 +49,13 @@ function ensureIndexes({
     purchaseCollection.createIndex({ isExchange: 1, createdAt: -1 }).catch(() => { });
     purchaseCollection.createIndex({ purchaseType: 1, createdAt: -1 }).catch(() => { });
     purchaseCollection.createIndex({ exchangeNo: 1 }).catch(() => { });
+    purchaseCollection.createIndex({ returnStatus: 1 }).catch(() => { });
+    if (purchaseReturnCollection) {
+        purchaseReturnCollection.createIndex({ returnNo: 1 }, { unique: true }).catch(err => console.error("Error creating purchaseReturn returnNo index:", err));
+        purchaseReturnCollection.createIndex({ supplierId: 1, createdAt: -1 }).catch(() => { });
+        purchaseReturnCollection.createIndex({ "items.purchaseId": 1 }).catch(() => { });
+        purchaseReturnCollection.createIndex({ createdAt: -1 }).catch(() => { });
+    }
     salesCollection.createIndex({ exchangeId: 1 }).catch(() => { });
     salesCollection.createIndex({ exchangeNo: 1 }).catch(() => { });
     productCollection.createIndex({ "variants.batches.supplierId": 1 }).catch(() => { });

@@ -507,7 +507,12 @@ const createPurchase = async (req, res) => {
         const supId = rawSup.supplierId || data.supplierId;
         const supplierId = supId && ObjectId.isValid(supId) ? new ObjectId(supId) : null;
         const supplierType = rawSup.type || (purchaseType === "exchange" ? "customer" : "vendor");
-        const supplierName = (rawSup.name || data.supplierName || data.supplier || (supplierType === "customer" ? "Walk-In Customer" : "Wholesale Vendor")).trim();
+        const supplierName = String(
+            rawSup.name ||
+            data.supplierName ||
+            (typeof data.supplier === "string" ? data.supplier : "") ||
+            (supplierType === "customer" ? "Walk-In Customer" : "Wholesale Vendor")
+        ).trim();
         const supplierPhone = (rawSup.phone || data.supplierPhone || "").trim();
         const supplierNid = (rawSup.nid || data.supplierNid || "").trim();
         const supplierAddress = (rawSup.address || data.supplierAddress || "").trim();
@@ -596,13 +601,9 @@ const createPurchase = async (req, res) => {
         const paidAmount = data.paidAmount !== undefined && data.paidAmount !== ''
             ? Math.max(0, Number(data.paidAmount))
             : totalCost;
-        const existingRefundAmount = Number(existingPurchase.refundAmount) || 0;
-        const existingCashRefunded = Number(existingPurchase.cashRefunded) || 0;
-        const effectiveNetCost = Math.max(0, totalCost - existingRefundAmount);
-        const effectiveNetPaid = Math.max(0, paidAmount - existingCashRefunded);
-        const dueAmount = Math.round(Math.max(0, effectiveNetCost - effectiveNetPaid) * 100) / 100;
+        const dueAmount = Math.round(Math.max(0, totalCost - paidAmount) * 100) / 100;
         const paymentStatus = dueAmount <= 0 ? "paid" : (paidAmount > 0 ? "partial" : "due");
-        const paymentMethod = data.paymentMethod || (purchaseType === "exchange" ? "Trade-In Credit" : "Cash");
+        const paymentMethod = data.paymentMethod || (purchaseType === "exchange" ? "Exchange" : "Cash");
 
         const localPaymentIds = new Set();
         const rawPayments = Array.isArray(data.payments) && data.payments.length > 0
@@ -612,7 +613,7 @@ const createPurchase = async (req, res) => {
                     amount: paidAmount,
                     method: paymentMethod,
                     date: data.purchaseDate ? new Date(data.purchaseDate) : new Date(),
-                    note: data.paymentNote || (purchaseType === "exchange" ? "Trade-in value credited" : "Initial payment")
+                    note: data.paymentNote || (purchaseType === "exchange" ? "Exchange value credited" : "Initial payment")
                 }
             ] : []);
 
@@ -688,10 +689,9 @@ const createPurchase = async (req, res) => {
                     const vVariantId = (v.variantId || "").trim();
                     if (incomingVariantId && vVariantId && incomingVariantId === vVariantId) return true;
                     const vTitle = (v.title || "").trim().toLowerCase();
+                    if (incomingTitle && vTitle) return incomingTitle === vTitle;
                     const vBarcode = (v.barcode || "").trim().toLowerCase();
-                    const titleMatch = incomingTitle && vTitle && vTitle === incomingTitle;
-                    const barcodeMatch = incomingBarcode && vBarcode && vBarcode === incomingBarcode;
-                    return titleMatch || barcodeMatch;
+                    return Boolean(incomingBarcode && vBarcode && vBarcode === incomingBarcode);
                 });
 
                 if (matchIndex !== -1) {
@@ -941,10 +941,9 @@ const updatePurchase = async (req, res) => {
                 const vVariantId = (v.variantId || "").trim();
                 if (targetVariantId && vVariantId && targetVariantId === vVariantId) return true;
                 const vTitle = (v.title || "").trim().toLowerCase();
+                if (targetTitle && vTitle) return targetTitle === vTitle;
                 const vBarcode = (v.barcode || "").trim().toLowerCase();
-                if (targetTitle && vTitle && vTitle === targetTitle) return true;
-                if (targetBarcode && vBarcode && vBarcode === targetBarcode) return true;
-                return false;
+                return Boolean(targetBarcode && vBarcode && vBarcode === targetBarcode);
             });
         };
 
@@ -1265,11 +1264,10 @@ const updatePurchase = async (req, res) => {
                             if (incoming.variantId && ov.variantId && incoming.variantId === ov.variantId) return true;
                             const inTitle = (incoming.title || "").trim().toLowerCase();
                             const ovTitle = (ov.title || "").trim().toLowerCase();
-                            if (inTitle && ovTitle && inTitle === ovTitle) return true;
+                            if (inTitle && ovTitle) return inTitle === ovTitle;
                             const inBar = (incoming.barcode || "").trim().toLowerCase();
                             const ovBar = (ov.barcode || "").trim().toLowerCase();
-                            if (inBar && ovBar && inBar === ovBar) return true;
-                            return false;
+                            return Boolean(inBar && ovBar && inBar === ovBar);
                         });
                     };
 
@@ -1533,7 +1531,7 @@ const updatePurchase = async (req, res) => {
         // 6. Payment, Due, and Multi-Installment Tracking
         const paymentMethod = data.paymentMethod !== undefined
             ? data.paymentMethod
-            : (existingPurchase.paymentMethod || (effectivePurchaseType === "exchange" ? "Trade-In Credit" : "Cash"));
+            : (existingPurchase.paymentMethod || (effectivePurchaseType === "exchange" ? "Exchange" : "Cash"));
         if (data.paymentNote !== undefined) {
             updatedFields.paymentNote = typeof data.paymentNote === "string" ? data.paymentNote.trim() : data.paymentNote;
         }

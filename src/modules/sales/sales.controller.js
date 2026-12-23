@@ -219,7 +219,19 @@ const getSalesReport = async (req, res) => {
         // 4. Payment Method filter
         if (paymentMethod && paymentMethod !== 'all') {
             hasActiveFilters = true;
-            andConditions.push({ paymentMethod: new RegExp(`^${paymentMethod}$`, 'i') });
+            const trimmedPayMethod = String(paymentMethod).trim();
+            const escapedPayMethod = trimmedPayMethod.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const exactMethodRegex = new RegExp(`^${escapedPayMethod}$`, 'i');
+            if (trimmedPayMethod.toLowerCase() === 'exchange') {
+                andConditions.push({ paymentMethod: exactMethodRegex });
+            } else {
+                andConditions.push({
+                    $or: [
+                        { paymentMethod: exactMethodRegex },
+                        { "payments.method": exactMethodRegex }
+                    ]
+                });
+            }
         }
 
         // 5. Order Status filter
@@ -444,8 +456,231 @@ const getSaleById = async (req, res) => {
         if (!sale) {
             return res.status(404).send({ message: "Sale record not found" });
         }
-        const { totalCost, totalProfit } = await enrichSalesWithProfit([sale], productCollection, purchaseCollection);
-        res.send({ ...sale, totalCost, grossProfit: totalProfit });
+
+        const items = Array.isArray(sale.items) ? sale.items : [];
+        const uniqueProductIds = [
+            ...new Set(
+                items
+                    .map((it) => it?.productId)
+                    .filter((pid) => pid && ObjectId.isValid(pid))
+                    .map((pid) => pid.toString())
+            )
+        ].map((pid) => new ObjectId(pid));
+
+        const customerPhone = typeof sale.customer?.phone === 'string' ? sale.customer.phone.trim() : '';
+
+        const linkedExchangePromise = (sale.isExchange && (sale.exchangeId || sale.exchangeNo))
+            ? purchaseCollection.findOne(
+                {
+                    isExchange: true,
+                    ...(sale.exchangeId && ObjectId.isValid(sale.exchangeId)
+                        ? { _id: new ObjectId(sale.exchangeId) }
+                        : { exchangeNo: sale.exchangeNo })
+                },
+                {
+                    projection: {
+                        _id: 1,
+                        exchangeNo: 1,
+                        productName: 1,
+                        paymentStatus: 1,
+                        dueAmount: 1,
+                        'exchangeDetails.optionType': 1,
+                        'exchangeDetails.deviceStatus': 1
+                    }
+                }
+            )
+            : Promise.resolve(null);
+
+        const customerSummaryPromise = customerPhone
+            ? salesCollection.aggregate([
+                { $match: { "customer.phone": customerPhone } },
+                {
+                    $group: {
+                        _id: null,
+                        totalOrders: { $sum: 1 },
+                        totalSpent: { $sum: { $ifNull: ["$totalPayable", 0] } },
+                        totalDue: { $sum: { $ifNull: ["$dueAmount", 0] } }
+                    }
+                }
+            ]).toArray()
+            : Promise.resolve([]);
+
+        const productsPromise = uniqueProductIds.length > 0
+            ? productCollection
+                .find(
+                    { _id: { $in: uniqueProductIds } },
+                    {
+                        projection: {
+                            name: 1,
+                            brand: 1,
+                            model: 1,
+                            category: 1,
+                            images: 1,
+                            image: 1,
+                            variants: 1,
+                            quantity: 1,
+                            status: 1,
+                            isExchange: 1,
+                            exchangeNo: 1
+                        }
+                    }
+                )
+                .toArray()
+            : Promise.resolve([]);
+
+        const [{ totalCost, totalProfit }, fetchedProducts, linkedExchangeDoc, customerAgg] = await Promise.all([
+            enrichSalesWithProfit([sale], productCollection, purchaseCollection),
+            productsPromise,
+            linkedExchangePromise,
+            customerSummaryPromise
+        ]);
+
+        const productMap = new Map(fetchedProducts.map((p) => [p._id.toString(), p]));
+
+        // Fetch exchange repair costs if any sold item came from an exchange product lacking saved cost
+        const exNos = [
+            ...new Set(
+                fetchedProducts
+                    .filter((p) => p.isExchange && p.exchangeNo)
+                    .map((p) => p.exchangeNo)
+            )
+        ];
+        const exchangeRepairMap = new Map();
+        if (exNos.length > 0) {
+            const exPurchases = await purchaseCollection
+                .find({ exchangeNo: { $in: exNos } }, { projection: { exchangeNo: 1, extraCost: 1 } })
+                .toArray();
+            for (const ep of exPurchases) {
+                if (ep?.exchangeNo) {
+                    exchangeRepairMap.set(ep.exchangeNo, Number(ep.extraCost) || 0);
+                }
+            }
+        }
+
+        const getImeiStr = (im) =>
+            typeof im === 'object' && im !== null
+                ? String(im.imei1 || im.imei || '').trim().toLowerCase()
+                : String(im || '').trim().toLowerCase();
+
+        const extractImage = (item, prod, matchedVariant) => {
+            if (typeof item?.image === 'string' && item.image.trim()) return item.image.trim();
+            if (Array.isArray(prod?.images) && prod.images.length > 0) {
+                const first = prod.images[0];
+                const url = typeof first === 'string' ? first : first?.url;
+                if (url && typeof url === 'string' && url.trim()) return url.trim();
+            }
+            if (typeof matchedVariant?.image === 'string' && matchedVariant.image.trim()) return matchedVariant.image.trim();
+            if (typeof prod?.image === 'string' && prod.image.trim()) return prod.image.trim();
+            return '';
+        };
+
+        const netRevenue = Math.max(
+            0,
+            (Number(sale.totalPayable) || 0) -
+                (Number(sale.deliveryFee) || 0) -
+                (Number(sale.refundAmount) || 0)
+        );
+        const grossItemsSum = items.reduce(
+            (sum, it) => sum + (Number(it?.total ?? ((Number(it?.unitPrice) || 0) * (Number(it?.quantity) || 1))) || 0),
+            0
+        );
+
+        const enrichedItems = items.map((item) => {
+            const prod = item?.productId ? productMap.get(item.productId.toString()) : null;
+            const variants = Array.isArray(prod?.variants) ? prod.variants : [];
+            const sVarId = String(item?.variantId || '').trim();
+            const sBarcode = String(item?.barcode || '').trim().toLowerCase();
+            const sTitle = String(item?.variantTitle || '').trim().toLowerCase();
+            const matchedVariant =
+                variants.find((v) => sVarId && String(v.variantId || '').trim() === sVarId) ||
+                variants.find((v) => sBarcode && String(v.barcode || '').trim().toLowerCase() === sBarcode) ||
+                variants.find((v) => sTitle && String(v.title || '').trim().toLowerCase() === sTitle) ||
+                variants[0] ||
+                null;
+
+            const origQty = Math.max(1, Number(item?.quantity) || 1);
+            const returnedQty = Math.max(0, Number(item?.returnedQuantity) || 0);
+            const effectiveQty = Math.max(0, origQty - returnedQty);
+
+            let resolvedUnitCost = 0;
+            if (item?.costPrice !== undefined && item?.costPrice !== null && Number.isFinite(Number(item.costPrice))) {
+                resolvedUnitCost = Number(item.costPrice);
+            } else if (item?.totalCost !== undefined && item?.totalCost !== null && Number.isFinite(Number(item.totalCost))) {
+                resolvedUnitCost = Number(item.totalCost) / origQty;
+            } else if (matchedVariant) {
+                const batches = Array.isArray(matchedVariant.batches) ? matchedVariant.batches : [];
+                const itemImeis = Array.isArray(item?.imeis) ? item.imeis.map(getImeiStr).filter(Boolean) : [];
+                if (itemImeis.length > 0 && batches.length > 0) {
+                    const matchedBatch = batches.find(
+                        (b) => Array.isArray(b.imeis) && b.imeis.some((bi) => itemImeis.includes(getImeiStr(bi)))
+                    );
+                    if (matchedBatch && Number(matchedBatch.purchasePrice) > 0) {
+                        resolvedUnitCost = Number(matchedBatch.purchasePrice);
+                    }
+                }
+                if (resolvedUnitCost === 0) {
+                    const firstPositiveBatch = batches.find((b) => (Number(b.purchasePrice) || 0) > 0);
+                    resolvedUnitCost = Number(firstPositiveBatch?.purchasePrice ?? matchedVariant.purchasePrice ?? 0) || 0;
+                }
+                if (prod?.isExchange && prod?.exchangeNo) {
+                    resolvedUnitCost += exchangeRepairMap.get(prod.exchangeNo) || 0;
+                }
+            }
+
+            resolvedUnitCost = round2(resolvedUnitCost);
+            const resolvedTotalCost = round2(resolvedUnitCost * effectiveQty);
+
+            const rawLineTotal = Number(item?.total ?? ((Number(item?.unitPrice) || 0) * origQty)) || 0;
+            const lineNetRevenue = grossItemsSum > 0
+                ? round2((rawLineTotal / grossItemsSum) * netRevenue)
+                : round2(rawLineTotal);
+            const lineProfit = round2(lineNetRevenue - resolvedTotalCost);
+
+            return {
+                ...item,
+                resolvedUnitCost,
+                resolvedTotalCost,
+                lineNetRevenue,
+                lineProfit,
+                resolvedImage: extractImage(item, prod, matchedVariant),
+                category: item?.category || prod?.category || '',
+                productStatus: prod?.status || null,
+                currentStock: prod && prod.quantity !== undefined && prod.quantity !== null ? Number(prod.quantity) : null
+            };
+        });
+
+        const profitMargin = netRevenue > 0 ? Math.round((totalProfit / netRevenue) * 1000) / 10 : 0;
+
+        const custRow = customerAgg[0];
+        const customerSummary = custRow
+            ? {
+                totalOrders: Number(custRow.totalOrders) || 0,
+                totalSpent: round2(custRow.totalSpent),
+                totalDue: round2(custRow.totalDue)
+            }
+            : null;
+
+        const linkedExchange = linkedExchangeDoc
+            ? {
+                _id: linkedExchangeDoc._id,
+                exchangeNo: linkedExchangeDoc.exchangeNo || null,
+                productName: linkedExchangeDoc.productName || '',
+                paymentStatus: linkedExchangeDoc.paymentStatus || null,
+                dueAmount: Number(linkedExchangeDoc.dueAmount) || 0,
+                optionType: linkedExchangeDoc.exchangeDetails?.optionType || null,
+                deviceStatus: linkedExchangeDoc.exchangeDetails?.deviceStatus || null
+            }
+            : null;
+
+        res.send({
+            ...sale,
+            items: enrichedItems,
+            totalCost,
+            grossProfit: totalProfit,
+            profitMargin,
+            customerSummary,
+            linkedExchange
+        });
     } catch (err) {
         console.error("Error fetching sale details:", err);
         res.status(500).send({ message: "Failed to fetch sale details" });
@@ -516,10 +751,10 @@ const createSale = async (req, res) => {
         saleData.saleType = isExchange ? "exchange" : (saleData.saleType || "standard");
         saleData.exchangeNo = saleData.exchangeNo || null;
         saleData.exchangeId = saleData.exchangeId && ObjectId.isValid(saleData.exchangeId) ? new ObjectId(saleData.exchangeId) : null;
-        saleData.tradeInCredit = Number(saleData.tradeInCredit) || 0;
+        saleData.exchangeCredit = Number(saleData.exchangeCredit) || 0;
         saleData.cashPaid = Number(saleData.cashPaid) || 0;
         saleData.shopPayout = Number(saleData.shopPayout) || 0;
-        saleData.tradeInDevice = saleData.tradeInDevice || null;
+        saleData.exchangeDevice = saleData.exchangeDevice || null;
 
         // 🌟 Multi-Payment & Due Normalization
         const totalPayable = Number(saleData.totalPayable) || 0;
@@ -531,14 +766,14 @@ const createSale = async (req, res) => {
 
         // Initialize payments array if not provided
         if (!Array.isArray(saleData.payments) || saleData.payments.length === 0) {
-            if (isExchange && saleData.tradeInCredit > 0) {
+            if (isExchange && saleData.exchangeCredit > 0) {
                 saleData.payments = [
                     {
                         paymentId: generatePaymentId(),
-                        method: "Trade-In Credit",
-                        amount: saleData.tradeInCredit,
+                        method: "Exchange",
+                        amount: saleData.exchangeCredit,
                         date: new Date(),
-                        note: `Trade-in credit from ${saleData.tradeInDevice?.productName || 'old device'}`
+                        note: `Exchange credit from ${saleData.exchangeDevice?.productName || 'old device'}`
                     },
                     ...(saleData.cashPaid > 0 ? [{
                         paymentId: generatePaymentId(),

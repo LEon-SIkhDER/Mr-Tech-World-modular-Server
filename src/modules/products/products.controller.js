@@ -1211,7 +1211,7 @@ const updateProductStatus = async (req, res) => {
             const resalePrice = Number(firstVariant?.mrp) || Number(firstVariant?.retailPrice) || 0;
             if (resalePrice <= 0) {
                 return res.status(400).send({
-                    message: "Cannot activate trade-in device without a resale price. Please set Target Resale Price in All Exchange first."
+                    message: "Cannot activate exchange device without a resale price. Please set Target Resale Price in All Exchange first."
                 });
             }
         }
@@ -1260,7 +1260,7 @@ const updateProductStatus = async (req, res) => {
 
         if (existingProduct.isExchange === true) {
             return res.status(400).send({
-                message: "Exchange trade-in products cannot be updated via PATCH /products/:id. Use PATCH /exchanges/:id or PUT /exchanges/:id/full instead."
+                message: "Exchange products cannot be updated via PATCH /products/:id. Use PATCH /exchanges/:id or PUT /exchanges/:id/full instead."
             });
         }
 

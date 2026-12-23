@@ -62,10 +62,9 @@ const findProductVariantIndex = (productVariants, targetVar, isSimple) => {
         const vVariantId = String(v.variantId || '').trim();
         if (targetVariantId && vVariantId && targetVariantId === vVariantId) return true;
         const vTitle = String(v.title || '').trim().toLowerCase();
+        if (targetTitle && vTitle) return targetTitle === vTitle;
         const vBarcode = String(v.barcode || '').trim().toLowerCase();
-        if (targetTitle && vTitle && targetTitle === vTitle) return true;
-        if (targetBarcode && vBarcode && targetBarcode === vBarcode) return true;
-        return false;
+        return Boolean(targetBarcode && vBarcode && targetBarcode === vBarcode);
     });
 };
 
@@ -250,7 +249,7 @@ const getReturnablePurchases = async (req, res) => {
             }
             if (isExchangePurchase(focusedPurchase)) {
                 return res.status(400).send({
-                    message: 'Exchange trade-in purchases cannot be returned to a supplier.'
+                    message: 'Exchange purchases cannot be returned to a supplier.'
                 });
             }
         }

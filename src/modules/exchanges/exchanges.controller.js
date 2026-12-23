@@ -289,7 +289,7 @@ function buildExchangeEnrichmentStages({ includeFullRelations = false } = {}) {
                             discountValue: 1,
                             discountAmount: 1,
                             totalPayable: 1,
-                            tradeInCredit: 1,
+                            exchangeCredit: 1,
                             cashPaid: 1,
                             shopPayout: 1,
                             paymentMethod: 1,
@@ -308,7 +308,7 @@ function buildExchangeEnrichmentStages({ includeFullRelations = false } = {}) {
                 as: "_linkedSaleDocs"
             }
         },
-        // 2. Lookup live inbound trade-in product (for current status, stock, brand, model, thumbnail)
+        // 2. Lookup live inbound exchange product (for current status, stock, brand, model, thumbnail)
         {
             $lookup: {
                 from: "products",
@@ -664,7 +664,7 @@ function buildExchangeEnrichmentStages({ includeFullRelations = false } = {}) {
                     ]
                 },
 
-                tradeInValue: toSafeNumber({ $ifNull: ["$subtotal", { $ifNull: ["$_firstVariant.purchasePrice", 0] }] }),
+                exchangeValue: toSafeNumber({ $ifNull: ["$subtotal", { $ifNull: ["$_firstVariant.purchasePrice", 0] }] }),
                 repairCost: toSafeNumber({ $ifNull: ["$extraCost", { $ifNull: ["$exchangeDetails.repairCost", 0] }] }),
                 targetResalePrice: toSafeNumber({
                     $ifNull: [
@@ -700,7 +700,7 @@ function buildExchangeEnrichmentStages({ includeFullRelations = false } = {}) {
                                 initialValue: 0,
                                 in: {
                                     $cond: [
-                                        { $ne: ["$$this.method", "Trade-In Credit"] },
+                                        { $ne: ["$$this.method", "Exchange"] },
                                         { $add: ["$$value", toSafeNumber("$$this.amount")] },
                                         "$$value"
                                     ]
@@ -719,7 +719,7 @@ function buildExchangeEnrichmentStages({ includeFullRelations = false } = {}) {
                                 initialValue: 0,
                                 in: {
                                     $cond: [
-                                        { $ne: ["$$this.method", "Trade-In Credit"] },
+                                        { $ne: ["$$this.method", "Exchange"] },
                                         { $add: ["$$value", toSafeNumber("$$this.amount")] },
                                         "$$value"
                                     ]
@@ -756,7 +756,7 @@ function buildExchangeEnrichmentStages({ includeFullRelations = false } = {}) {
                                                     $and: [
                                                         { $eq: [{ $type: "$$p.method" }, "string"] },
                                                         { $ne: ["$$p.method", ""] },
-                                                        { $ne: ["$$p.method", "Trade-In Credit"] },
+                                                        { $ne: ["$$p.method", "Exchange"] },
                                                         { $gt: [toSafeNumber("$$p.amount"), 0] }
                                                     ]
                                                 }
@@ -773,7 +773,7 @@ function buildExchangeEnrichmentStages({ includeFullRelations = false } = {}) {
                             $cond: [
                                 { $and: [{ $eq: [{ $type: "$paymentMethod" }, "string"] }, { $ne: ["$paymentMethod", ""] }] },
                                 "$paymentMethod",
-                                { $cond: ["$hasStoreDevice", "Trade-In Credit", "Due"] }
+                                { $cond: ["$hasStoreDevice", "Exchange", "Due"] }
                             ]
                         }
                     ]
@@ -788,13 +788,13 @@ function buildExchangeEnrichmentStages({ includeFullRelations = false } = {}) {
         {
             $addFields: {
                 totalInvestment: toSafeNumber({
-                    $ifNull: ["$totalCost", { $add: ["$tradeInValue", "$repairCost"] }]
+                    $ifNull: ["$totalCost", { $add: ["$exchangeValue", "$repairCost"] }]
                 }),
                 netDifference: {
                     $cond: [
                         "$hasStoreDevice",
-                        { $subtract: ["$storeFinalPrice", "$tradeInValue"] },
-                        { $multiply: ["$tradeInValue", -1] }
+                        { $subtract: ["$storeFinalPrice", "$exchangeValue"] },
+                        { $multiply: ["$exchangeValue", -1] }
                     ]
                 },
                 totalDue: { $add: ["$customerDue", "$shopDue"] }
@@ -1083,12 +1083,12 @@ const getExchanges = async (req, res) => {
             }
         }
 
-        // 6. Payment Method filter (Cash, bKash, Nagad, Card, Bank Transfer, Others, Trade-In Credit)
+        // 6. Payment Method filter (Cash, bKash, Nagad, Card, Bank Transfer, Others, Exchange)
         const rawPayMethod = String(paymentMethod || "").trim();
         if (rawPayMethod && rawPayMethod.toLowerCase() !== "all") {
             hasActiveFilters = true;
             const exactMethodRegex = new RegExp(`^${rawPayMethod.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i");
-            if (rawPayMethod.toLowerCase() === "trade-in credit") {
+            if (rawPayMethod.toLowerCase() === "exchange") {
                 postEnrichConditions.push({ cashPaymentMethod: exactMethodRegex });
             } else {
                 postEnrichConditions.push({
@@ -1128,14 +1128,14 @@ const getExchanges = async (req, res) => {
             postEnrichConditions.push({ hasDeviceIssues: hasDeviceIssues === "true" || hasDeviceIssues === true });
         }
 
-        // 11. Trade-In Valuation Amount Range filter
+        // 11. Exchange Valuation Amount Range filter
         if (minAmount !== undefined && minAmount !== "" && !isNaN(Number(minAmount))) {
             hasActiveFilters = true;
-            postEnrichConditions.push({ tradeInValue: { $gte: Number(minAmount) } });
+            postEnrichConditions.push({ exchangeValue: { $gte: Number(minAmount) } });
         }
         if (maxAmount !== undefined && maxAmount !== "" && !isNaN(Number(maxAmount))) {
             hasActiveFilters = true;
-            postEnrichConditions.push({ tradeInValue: { $lte: Number(maxAmount) } });
+            postEnrichConditions.push({ exchangeValue: { $lte: Number(maxAmount) } });
         }
 
         // Pagination & Sorting setup
@@ -1146,7 +1146,7 @@ const getExchanges = async (req, res) => {
         const allowedSortFields = [
             "createdAt",
             "purchaseDate",
-            "tradeInValue",
+            "exchangeValue",
             "totalInvestment",
             "totalCost",
             "storeFinalPrice",
@@ -1168,7 +1168,7 @@ const getExchanges = async (req, res) => {
             $group: {
                 _id: null,
                 totalExchanges: { $sum: 1 },
-                totalTradeInValue: { $sum: "$tradeInValue" },
+                totalExchangeValue: { $sum: "$exchangeValue" },
                 totalStoreDeviceValue: { $sum: "$storeFinalPrice" },
                 totalRepairCost: { $sum: "$repairCost" },
                 totalInvestment: { $sum: "$totalInvestment" },
@@ -1178,7 +1178,7 @@ const getExchanges = async (req, res) => {
                 totalCustomerDue: { $sum: "$customerDue" },
                 totalShopDue: { $sum: "$shopDue" },
                 totalDue: { $sum: "$totalDue" },
-                avgTradeInValue: { $avg: "$tradeInValue" },
+                avgExchangeValue: { $avg: "$exchangeValue" },
                 pendingRepairCount: {
                     $sum: { $cond: [{ $eq: ["$deviceStatus", "pending_repair"] }, 1, 0] }
                 },
@@ -1207,7 +1207,7 @@ const getExchanges = async (req, res) => {
             $project: {
                 _id: 0,
                 totalExchanges: 1,
-                totalTradeInValue: { $round: ["$totalTradeInValue", 2] },
+                totalExchangeValue: { $round: ["$totalExchangeValue", 2] },
                 totalStoreDeviceValue: { $round: ["$totalStoreDeviceValue", 2] },
                 totalRepairCost: { $round: ["$totalRepairCost", 2] },
                 totalInvestment: { $round: ["$totalInvestment", 2] },
@@ -1218,7 +1218,7 @@ const getExchanges = async (req, res) => {
                 totalCustomerDue: { $round: ["$totalCustomerDue", 2] },
                 totalShopDue: { $round: ["$totalShopDue", 2] },
                 totalDue: { $round: ["$totalDue", 2] },
-                avgTradeInValue: { $round: [{ $ifNull: ["$avgTradeInValue", 0] }, 2] },
+                avgExchangeValue: { $round: [{ $ifNull: ["$avgExchangeValue", 0] }, 2] },
                 pendingRepairCount: 1,
                 activeStockCount: 1,
                 resoldCount: 1,
@@ -1274,7 +1274,7 @@ const getExchanges = async (req, res) => {
         const facetData = facetResult[0] || { summary: [], exchanges: [] };
         const defaultSummary = {
             totalExchanges: 0,
-            totalTradeInValue: 0,
+            totalExchangeValue: 0,
             totalStoreDeviceValue: 0,
             totalRepairCost: 0,
             totalInvestment: 0,
@@ -1285,7 +1285,7 @@ const getExchanges = async (req, res) => {
             totalCustomerDue: 0,
             totalShopDue: 0,
             totalDue: 0,
-            avgTradeInValue: 0,
+            avgExchangeValue: 0,
             pendingRepairCount: 0,
             activeStockCount: 0,
             resoldCount: 0,
@@ -1331,7 +1331,7 @@ function buildExchangeTransactions(exchange) {
 
     const purchasePayments = Array.isArray(exchange.payments) ? exchange.payments : [];
     const salePayments = Array.isArray(exchange.salePayments) ? exchange.salePayments : [];
-    const hasPurchaseTradeInCredit = purchasePayments.some((p) => p?.method === "Trade-In Credit");
+    const hasPurchaseExchangeCredit = purchasePayments.some((p) => p?.method === "Exchange");
 
     const normalizeEntry = (entry, source) => {
         const note = typeof entry?.note === "string" ? entry.note : "";
@@ -1354,7 +1354,7 @@ function buildExchangeTransactions(exchange) {
     const combined = [
         ...purchasePayments.map((p) => normalizeEntry(p, "purchase")),
         ...salePayments
-            .filter((p) => !(hasPurchaseTradeInCredit && p?.method === "Trade-In Credit"))
+            .filter((p) => !(hasPurchaseExchangeCredit && p?.method === "Exchange"))
             .map((p) => normalizeEntry(p, "sale"))
     ].filter((tx) => tx.amount > 0);
 
@@ -1474,7 +1474,7 @@ const createExchange = async (req, res) => {
     try {
         const data = req.body;
         if (!data || !data.productName || !data.productName.trim()) {
-            return res.status(400).send({ message: "Customer trade-in device name is required." });
+            return res.status(400).send({ message: "Customer exchange device name is required." });
         }
         const variantValidationError = validateVariantSpecsInput(data.variantSpecs);
         if (variantValidationError) {
@@ -1543,7 +1543,7 @@ const createExchange = async (req, res) => {
         }
         const hasImei = imeiList.length > 0;
 
-        // 2b. Pre-validate Target Store Product, Variant & IMEI before creating trade-in records
+        // 2b. Pre-validate Target Store Product, Variant & IMEI before creating exchange records
         const hasTargetProduct = Boolean(data.targetProduct && data.targetProduct.productId);
         const isBuybackOnly = !hasTargetProduct; // Option 4
         const getImeiVal = (im) => (typeof im === "object" && im !== null ? String(im.imei1 || "").trim() : String(im || "").trim());
@@ -1612,7 +1612,7 @@ const createExchange = async (req, res) => {
             if (data.imei1 && requestedImei1 && String(data.imei1).trim().toLowerCase() === requestedImei1.toLowerCase()) {
                 return res.status(400).send({
                     success: false,
-                    message: "Customer trade-in IMEI cannot be the same as the outbound store device IMEI."
+                    message: "Customer exchange IMEI cannot be the same as the outbound store device IMEI."
                 });
             }
             if (requestedImei1 && Array.isArray(targetVariant.imeis) && targetVariant.imeis.length > 0) {
@@ -1630,14 +1630,14 @@ const createExchange = async (req, res) => {
         }
 
         // 3. Register Incoming Phone into productCollection (So it can be resold or repaired)
-        const tradeInVariantId = await generateVariantId();
-        const tradeInValue = roundMoney(Math.max(0, Number(data.tradeInValue) || 0));
+        const exchangeVariantId = await generateVariantId();
+        const exchangeValue = roundMoney(Math.max(0, Number(data.exchangeValue) || 0));
         const repairCost = roundMoney(Math.max(0, Number(data.repairCost) || 0));
-        const totalInvestment = roundMoney(tradeInValue + repairCost);
+        const totalInvestment = roundMoney(exchangeValue + repairCost);
         const isPendingRepair = Boolean(data.isPendingRepair);
         const rawTargetResale = Math.max(0, Number(data.targetResalePrice) || 0);
         const isResalePriceSet = rawTargetResale > 0;
-        const targetResalePrice = rawTargetResale > 0 ? rawTargetResale : (isPendingRepair ? 0 : tradeInValue);
+        const targetResalePrice = rawTargetResale > 0 ? rawTargetResale : (isPendingRepair ? 0 : exchangeValue);
 
         const inboundBatch = {
             batchId: new ObjectId().toString(),
@@ -1645,7 +1645,7 @@ const createExchange = async (req, res) => {
             supplierId: null,
             supplierName: customerName,
             supplierType: "customer",
-            purchasePrice: tradeInValue,
+            purchasePrice: exchangeValue,
             receivedQuantity: 1,
             remainingQuantity: 1,
             imeis: imeiList,
@@ -1673,12 +1673,12 @@ const createExchange = async (req, res) => {
                 : (data.phonePhotos || []).map(p => ({ url: p.url, publicId: p.publicId })),
             variants: [
                 {
-                    variantId: tradeInVariantId,
+                    variantId: exchangeVariantId,
                     title: variantSpec.title,
                     combination: variantSpec.combination,
                     attributes: variantSpec.attributes,
-                    barcode: (data.imei1 || tradeInVariantId).trim(),
-                    purchasePrice: tradeInValue,
+                    barcode: (data.imei1 || exchangeVariantId).trim(),
+                    purchasePrice: exchangeValue,
                     retailPrice: targetResalePrice,
                     mrp: targetResalePrice,
                     quantity: 1,
@@ -1728,23 +1728,23 @@ const createExchange = async (req, res) => {
             : 0;
         const storePrice = !isBuybackOnly ? roundMoney(Math.max(0, storeBasePrice - discountAmount)) : 0;
 
-        const netDifference = isBuybackOnly ? roundMoney(-tradeInValue) : roundMoney(storePrice - tradeInValue);
+        const netDifference = isBuybackOnly ? roundMoney(-exchangeValue) : roundMoney(storePrice - exchangeValue);
         const isPayOut = !isBuybackOnly && netDifference < 0;
         const isPayIn = !isBuybackOnly && netDifference > 0;
 
         const customerPaidAmount = isPayIn ? roundMoney(Math.min(netDifference, rawCustomerPaid)) : 0;
         const shopPayoutAmount = isBuybackOnly
-            ? roundMoney(Math.min(tradeInValue, rawShopPayout))
+            ? roundMoney(Math.min(exchangeValue, rawShopPayout))
             : (isPayOut ? roundMoney(Math.min(Math.abs(netDifference), rawShopPayout)) : 0);
 
         const selectedCashMethod = String(data.paymentMethod || "Cash").trim() || "Cash";
         const purchasePaid = isBuybackOnly
             ? shopPayoutAmount
-            : (isPayOut ? roundMoney(Math.min(tradeInValue, storePrice + shopPayoutAmount)) : tradeInValue);
-        const purchaseDue = roundMoney(Math.max(0, tradeInValue - purchasePaid));
+            : (isPayOut ? roundMoney(Math.min(exchangeValue, storePrice + shopPayoutAmount)) : exchangeValue);
+        const purchaseDue = roundMoney(Math.max(0, exchangeValue - purchasePaid));
         const purchasePaymentMethod = isBuybackOnly
             ? (purchasePaid > 0 ? selectedCashMethod : "")
-            : (isPayOut && shopPayoutAmount > 0 ? `Split (Trade-In + ${selectedCashMethod})` : "Trade-In Credit");
+            : (isPayOut && shopPayoutAmount > 0 ? `Split (Exchange + ${selectedCashMethod})` : "Exchange");
         const purchasePaymentStatus = purchaseDue <= 0 ? "paid" : (purchasePaid > 0 ? "partial" : "due");
 
         const purchasePayments = isBuybackOnly
@@ -1760,17 +1760,17 @@ const createExchange = async (req, res) => {
             : [
                 {
                     paymentId: generatePaymentId(),
-                    method: "Trade-In Credit",
-                    amount: isPayOut ? storePrice : tradeInValue,
+                    method: "Exchange",
+                    amount: isPayOut ? storePrice : exchangeValue,
                     date: now,
-                    note: `Trade-in credit applied for ${data.productName}`
+                    note: `Exchange credit applied for ${data.productName}`
                 },
                 ...(isPayOut && shopPayoutAmount > 0 ? [{
                     paymentId: generatePaymentId(),
                     method: selectedCashMethod,
                     amount: shopPayoutAmount,
                     date: now,
-                    note: "Cash payout to customer for trade-in balance"
+                    note: "Cash payout to customer for exchange balance"
                 }] : [])
             ];
 
@@ -1812,12 +1812,12 @@ const createExchange = async (req, res) => {
             totalImeis: imeiList.length,
             variants: [
                 {
-                    variantId: tradeInVariantId,
+                    variantId: exchangeVariantId,
                     title: variantSpec.title,
                     combination: variantSpec.combination,
                     attributes: variantSpec.attributes,
-                    barcode: (data.imei1 || tradeInVariantId).trim(),
-                    purchasePrice: tradeInValue,
+                    barcode: (data.imei1 || exchangeVariantId).trim(),
+                    purchasePrice: exchangeValue,
                     retailPrice: targetResalePrice,
                     mrp: targetResalePrice,
                     quantity: 1,
@@ -1825,7 +1825,7 @@ const createExchange = async (req, res) => {
                 }
             ],
 
-            subtotal: tradeInValue,
+            subtotal: exchangeValue,
             extraCost: repairCost,
             shippingCost: 0,
             totalCost: totalInvestment,
@@ -1985,11 +1985,11 @@ const createExchange = async (req, res) => {
                 // Financials for Sale
                 const subtotalPrice = storeBasePrice;
                 const discountAmt = discountAmount;
-                const tradeInAppliedToSale = roundMoney(Math.min(storePrice, tradeInValue));
-                const totalSettledPaid = roundMoney(Math.min(storePrice, tradeInAppliedToSale + customerPaidAmount));
+                const exchangeAppliedToSale = roundMoney(Math.min(storePrice, exchangeValue));
+                const totalSettledPaid = roundMoney(Math.min(storePrice, exchangeAppliedToSale + customerPaidAmount));
                 const customerDue = roundMoney(Math.max(0, storePrice - totalSettledPaid));
                 const salePaymentStatus = customerDue <= 0 ? "paid" : (totalSettledPaid > 0 ? "partial" : "due");
-                const salePaymentMethod = customerPaidAmount > 0 ? `Split (Trade-In + ${selectedCashMethod})` : "Trade-In Credit";
+                const salePaymentMethod = customerPaidAmount > 0 ? `Split (Exchange + ${selectedCashMethod})` : "Exchange";
 
                 const repairAddon = await resolveExchangeRepairAddon(purchaseCollection, storeProduct);
                 const resolvedUnitCost = roundMoney((Number(soldBatchCost) || 0) + repairAddon);
@@ -2041,17 +2041,17 @@ const createExchange = async (req, res) => {
                     totalCost: resolvedUnitCost,
                     grossProfit: Math.round((storePrice - resolvedUnitCost) * 100) / 100,
 
-                    tradeInCredit: tradeInValue,
+                    exchangeCredit: exchangeValue,
                     cashPaid: customerPaidAmount,
                     shopPayout: shopPayoutAmount,
 
-                    tradeInDevice: {
+                    exchangeDevice: {
                         productName: data.productName.trim(),
                         variantTitle: variantSpec.title,
                         imei1: data.imei1 || "",
                         imei2: data.imei2 || "",
                         condition: "used",
-                        tradeInValue: tradeInValue,
+                        exchangeValue: exchangeValue,
                         purchaseInvoiceNo: exchangeNo
                     },
 
@@ -2059,10 +2059,10 @@ const createExchange = async (req, res) => {
                     payments: [
                         {
                             paymentId: generatePaymentId(),
-                            method: "Trade-In Credit",
-                            amount: tradeInAppliedToSale,
+                            method: "Exchange",
+                            amount: exchangeAppliedToSale,
                             date: now,
-                            note: `Trade-in credit from ${data.productName}`
+                            note: `Exchange credit from ${data.productName}`
                         },
                         ...(customerPaidAmount > 0 ? [{
                             paymentId: generatePaymentId(),
@@ -2363,11 +2363,11 @@ const updateExchange = async (req, res) => {
             }
             : (existingDetails.accessories || { box: false, charger: false, memo: false });
 
-        const tradeInValue = Number(existingExchange.subtotal ?? firstExVariant?.purchasePrice ?? 0);
+        const exchangeValue = Number(existingExchange.subtotal ?? firstExVariant?.purchasePrice ?? 0);
         const nextRepairCost = data.repairCost !== undefined
             ? roundMoney(Math.max(0, Number(data.repairCost) || 0))
             : roundMoney(Math.max(0, Number(existingExchange.extraCost ?? existingDetails.repairCost ?? 0)));
-        const nextTotalInvestment = roundMoney(tradeInValue + nextRepairCost);
+        const nextTotalInvestment = roundMoney(exchangeValue + nextRepairCost);
 
         const currentResalePrice = Number(firstProdVariant?.mrp ?? firstExVariant?.mrp ?? firstExVariant?.retailPrice ?? 0);
         const nextTargetResalePrice = isDeviceSoldOrRemoved
@@ -2394,7 +2394,7 @@ const updateExchange = async (req, res) => {
             if (isDeviceSoldOrRemoved) {
                 return res.status(400).send({
                     success: false,
-                    message: "Cannot change status because the trade-in device has already been resold or removed."
+                    message: "Cannot change status because the exchange device has already been resold or removed."
                 });
             }
             if (requestedStatus === "active" && nextTargetResalePrice <= 0) {
@@ -2439,8 +2439,8 @@ const updateExchange = async (req, res) => {
                     cashPaid: newCashPaid,
                     dueAmount: newSaleDue,
                     paymentStatus: newSalePayStatus,
-                    ...(!linkedSale.paymentMethod || linkedSale.paymentMethod === "Trade-In Credit"
-                        ? { paymentMethod: `Split (Trade-In + ${settlePaymentMethod})` }
+                    ...(!linkedSale.paymentMethod || linkedSale.paymentMethod === "Exchange"
+                        ? { paymentMethod: `Split (Exchange + ${settlePaymentMethod})` }
                         : {}),
                     updatedAt: now
                 };
@@ -2469,8 +2469,8 @@ const updateExchange = async (req, res) => {
                 purchaseUpdateFields.paymentStatus = newPurchasePayStatus;
                 if (!linkedSale && (!existingExchange.paymentMethod || existingExchange.paymentMethod === "Due")) {
                     purchaseUpdateFields.paymentMethod = settlePaymentMethod;
-                } else if (linkedSale && (!existingExchange.paymentMethod || existingExchange.paymentMethod === "Trade-In Credit")) {
-                    purchaseUpdateFields.paymentMethod = `Split (Trade-In + ${settlePaymentMethod})`;
+                } else if (linkedSale && (!existingExchange.paymentMethod || existingExchange.paymentMethod === "Exchange")) {
+                    purchaseUpdateFields.paymentMethod = `Split (Exchange + ${settlePaymentMethod})`;
                 }
                 if (Array.isArray(existingExchange.payments)) {
                     purchaseUpdateFields._pushPayment = newPaymentEntry;
@@ -2591,7 +2591,7 @@ const updateExchange = async (req, res) => {
             );
         }
 
-        // 7. Sync customer KYC & trade-in info on linked outbound sale (if any)
+        // 7. Sync customer KYC & exchange info on linked outbound sale (if any)
         if (linkedSale) {
             await salesCollection.updateOne(
                 { _id: linkedSale._id },
@@ -2601,8 +2601,8 @@ const updateExchange = async (req, res) => {
                         "customer.phone": nextCustomerPhone,
                         "customer.nid": nextCustomerNid,
                         "customer.address": nextCustomerAddress,
-                        "tradeInDevice.productName": nextProductName,
-                        "tradeInDevice.variantTitle": nextVariantTitle,
+                        "exchangeDevice.productName": nextProductName,
+                        "exchangeDevice.variantTitle": nextVariantTitle,
                         updatedAt: now
                     }
                 }
@@ -2706,7 +2706,7 @@ const fullUpdateExchange = async (req, res) => {
         // 1. Validate inputs before any database mutation
         const productName = String(data.productName || "").trim();
         if (!productName) {
-            return res.status(400).send({ success: false, message: "Customer trade-in device name is required." });
+            return res.status(400).send({ success: false, message: "Customer exchange device name is required." });
         }
         const variantValidationError = validateVariantSpecsInput(data.variantSpecs);
         if (variantValidationError) {
@@ -2731,7 +2731,7 @@ const fullUpdateExchange = async (req, res) => {
             if (nextImei1 !== prevImei1 || nextImei2 !== prevImei2) {
                 return res.status(400).send({
                     success: false,
-                    message: "Cannot change inbound device IMEI because this trade-in device has already been sold."
+                    message: "Cannot change inbound device IMEI because this exchange device has already been sold."
                 });
             }
             if (Boolean(data.isPendingRepair)) {
@@ -2771,7 +2771,7 @@ const fullUpdateExchange = async (req, res) => {
         if (nextImei1 && nextOutImei1 && nextImei1.toLowerCase() === nextOutImei1.toLowerCase()) {
             return res.status(400).send({
                 success: false,
-                message: "Customer trade-in IMEI cannot be the same as the outbound store device IMEI."
+                message: "Customer exchange IMEI cannot be the same as the outbound store device IMEI."
             });
         }
 
@@ -2899,9 +2899,9 @@ const fullUpdateExchange = async (req, res) => {
         const storePrice = nextHasTarget ? roundMoney(Math.max(0, storeBasePrice - discountAmount)) : 0;
 
         // Financials
-        const tradeInValue = roundMoney(Math.max(0, Number(data.tradeInValue) || 0));
+        const exchangeValue = roundMoney(Math.max(0, Number(data.exchangeValue) || 0));
         const repairCost = roundMoney(Math.max(0, Number(data.repairCost) || 0));
-        const totalInvestment = roundMoney(tradeInValue + repairCost);
+        const totalInvestment = roundMoney(exchangeValue + repairCost);
 
         if (hasOutboundReturn) {
             const pricingChanged =
@@ -2915,22 +2915,22 @@ const fullUpdateExchange = async (req, res) => {
                 });
             }
 
-            const prevTradeInValue = roundMoney(Number(existingExchange.subtotal ?? prevFirstVariant?.purchasePrice ?? 0));
+            const prevExchangeValue = roundMoney(Number(existingExchange.subtotal ?? prevFirstVariant?.purchasePrice ?? 0));
             const prevInitialCustomerPaid = roundMoney(
                 (Array.isArray(linkedSale?.payments) ? linkedSale.payments : [])
-                    .filter((p) => !isExchangeSettlementEntry(p) && p?.method !== "Trade-In Credit")
+                    .filter((p) => !isExchangeSettlementEntry(p) && p?.method !== "Exchange")
                     .reduce((sum, p) => sum + (Number(p?.amount) || 0), 0)
             );
             const prevInitialShopPayout = roundMoney(
                 (Array.isArray(existingExchange.payments) ? existingExchange.payments : [])
-                    .filter((p) => !isExchangeSettlementEntry(p) && p?.method !== "Trade-In Credit")
+                    .filter((p) => !isExchangeSettlementEntry(p) && p?.method !== "Exchange")
                     .reduce((sum, p) => sum + (Number(p?.amount) || 0), 0)
             );
             const reqCustomerPaid = roundMoney(Math.max(0, Number(data.customerPaidAmount) || 0));
             const reqShopPayout = roundMoney(Math.max(0, Number(data.shopPayoutAmount) || 0));
 
             if (
-                tradeInValue !== prevTradeInValue ||
+                exchangeValue !== prevExchangeValue ||
                 reqCustomerPaid !== prevInitialCustomerPaid ||
                 reqShopPayout !== prevInitialShopPayout
             ) {
@@ -2950,7 +2950,7 @@ const fullUpdateExchange = async (req, res) => {
         const isPendingRepair = isInboundSold ? false : Boolean(data.isPendingRepair);
         const rawTargetResale = roundMoney(Math.max(0, Number(data.targetResalePrice) || 0));
         const isResalePriceSet = rawTargetResale > 0;
-        const targetResalePrice = rawTargetResale > 0 ? rawTargetResale : (isPendingRepair ? 0 : tradeInValue);
+        const targetResalePrice = rawTargetResale > 0 ? rawTargetResale : (isPendingRepair ? 0 : exchangeValue);
 
         if (!isInboundSold && !isPendingRepair && targetResalePrice <= 0) {
             return res.status(400).send({
@@ -2960,7 +2960,7 @@ const fullUpdateExchange = async (req, res) => {
         }
 
         const isBuybackOnly = !nextHasTarget;
-        const netDifference = isBuybackOnly ? roundMoney(-tradeInValue) : roundMoney(storePrice - tradeInValue);
+        const netDifference = isBuybackOnly ? roundMoney(-exchangeValue) : roundMoney(storePrice - exchangeValue);
         const isPayOut = !isBuybackOnly && netDifference < 0;
         const isPayIn = !isBuybackOnly && netDifference > 0;
         const optionId = isBuybackOnly ? 4 : (netDifference === 0 ? 1 : (isPayIn ? 2 : 3));
@@ -2980,7 +2980,7 @@ const fullUpdateExchange = async (req, res) => {
             });
         }
 
-        const requiredShopCash = isBuybackOnly ? tradeInValue : (isPayOut ? roundMoney(Math.abs(netDifference)) : 0);
+        const requiredShopCash = isBuybackOnly ? exchangeValue : (isPayOut ? roundMoney(Math.abs(netDifference)) : 0);
         if (purchaseSettledTotal > 0 && !(isPayOut || isBuybackOnly)) {
             return res.status(400).send({
                 success: false,
@@ -3129,13 +3129,13 @@ const fullUpdateExchange = async (req, res) => {
             })
             : [];
         const totalCustomerPaid = roundMoney(initialCustomerPaid + saleSettledTotal);
-        const tradeInAppliedToSale = nextHasTarget ? roundMoney(Math.min(storePrice, tradeInValue)) : 0;
-        const salePaidAmount = nextHasTarget ? roundMoney(Math.min(storePrice, tradeInAppliedToSale + totalCustomerPaid)) : 0;
+        const exchangeAppliedToSale = nextHasTarget ? roundMoney(Math.min(storePrice, exchangeValue)) : 0;
+        const salePaidAmount = nextHasTarget ? roundMoney(Math.min(storePrice, exchangeAppliedToSale + totalCustomerPaid)) : 0;
         const saleDueAmount = nextHasTarget ? roundMoney(Math.max(0, storePrice - salePaidAmount)) : 0;
         const salePaymentStatus = saleDueAmount <= 0 ? "paid" : (salePaidAmount > 0 ? "partial" : "due");
         const salePaymentMethod = totalCustomerPaid > 0
-            ? `Split (Trade-In + ${initialCustomerPaid > 0 ? selectedCashMethod : (rechainedSaleSettlements[0]?.method || selectedCashMethod)})`
-            : "Trade-In Credit";
+            ? `Split (Exchange + ${initialCustomerPaid > 0 ? selectedCashMethod : (rechainedSaleSettlements[0]?.method || selectedCashMethod)})`
+            : "Exchange";
 
         const initialShopPayout = (isPayOut || isBuybackOnly)
             ? roundMoney(Math.min(Math.max(0, requiredShopCash - purchaseSettledTotal), Math.max(0, Number(data.shopPayoutAmount) || 0)))
@@ -3151,15 +3151,15 @@ const fullUpdateExchange = async (req, res) => {
         const totalShopPayout = roundMoney(initialShopPayout + purchaseSettledTotal);
         const purchasePaid = isBuybackOnly
             ? totalShopPayout
-            : (isPayOut ? roundMoney(Math.min(tradeInValue, storePrice + totalShopPayout)) : tradeInValue);
-        const purchaseDue = roundMoney(Math.max(0, tradeInValue - purchasePaid));
+            : (isPayOut ? roundMoney(Math.min(exchangeValue, storePrice + totalShopPayout)) : exchangeValue);
+        const purchaseDue = roundMoney(Math.max(0, exchangeValue - purchasePaid));
         const purchasePaymentStatus = purchaseDue <= 0 ? "paid" : (purchasePaid > 0 ? "partial" : "due");
         const resolvedPurchaseCashMethod = initialShopPayout > 0
             ? selectedCashMethod
             : (rechainedPurchaseSettlements[0]?.method || selectedCashMethod);
         const purchasePaymentMethod = isBuybackOnly
             ? (totalShopPayout > 0 ? resolvedPurchaseCashMethod : "")
-            : (isPayOut && totalShopPayout > 0 ? `Split (Trade-In + ${resolvedPurchaseCashMethod})` : "Trade-In Credit");
+            : (isPayOut && totalShopPayout > 0 ? `Split (Exchange + ${resolvedPurchaseCashMethod})` : "Exchange");
 
         const existingNonSettlementPurchase = (Array.isArray(existingExchange.payments) ? existingExchange.payments : [])
             .filter((p) => !isExchangeSettlementEntry(p));
@@ -3177,17 +3177,17 @@ const fullUpdateExchange = async (req, res) => {
             : [
                 {
                     paymentId: existingNonSettlementPurchase[0]?.paymentId || generateExchangePaymentId(),
-                    method: "Trade-In Credit",
-                    amount: isPayOut ? storePrice : tradeInValue,
+                    method: "Exchange",
+                    amount: isPayOut ? storePrice : exchangeValue,
                     date: existingNonSettlementPurchase[0]?.date || existingExchange.createdAt || now,
-                    note: `Trade-in credit applied for ${productName}`
+                    note: `Exchange credit applied for ${productName}`
                 },
                 ...(isPayOut && initialShopPayout > 0 ? [{
                     paymentId: existingNonSettlementPurchase[1]?.paymentId || generateExchangePaymentId(),
                     method: selectedCashMethod,
                     amount: initialShopPayout,
                     date: existingNonSettlementPurchase[1]?.date || existingExchange.createdAt || now,
-                    note: "Cash payout to customer for trade-in balance"
+                    note: "Cash payout to customer for exchange balance"
                 }] : []),
                 ...rechainedPurchaseSettlements
             ];
@@ -3198,10 +3198,10 @@ const fullUpdateExchange = async (req, res) => {
             ? [
                 {
                     paymentId: existingNonSettlementSale[0]?.paymentId || generateExchangePaymentId(),
-                    method: "Trade-In Credit",
-                    amount: tradeInAppliedToSale,
+                    method: "Exchange",
+                    amount: exchangeAppliedToSale,
                     date: existingNonSettlementSale[0]?.date || linkedSale?.createdAt || now,
-                    note: `Trade-in credit from ${productName}`
+                    note: `Exchange credit from ${productName}`
                 },
                 ...(initialCustomerPaid > 0 ? [{
                     paymentId: existingNonSettlementSale[1]?.paymentId || generateExchangePaymentId(),
@@ -3275,7 +3275,7 @@ const fullUpdateExchange = async (req, res) => {
         const settlementSummary = {
             optionId,
             typeName: optionType,
-            tradeInVal: tradeInValue,
+            exchangeVal: exchangeValue,
             storeBasePrice,
             rawDiscount: discountValue,
             discountAmount,
@@ -3283,7 +3283,7 @@ const fullUpdateExchange = async (req, res) => {
             hasStoreDevice: nextHasTarget,
             netDifference,
             customerDue: isPayIn ? netDifference : 0,
-            shopRefund: isBuybackOnly ? tradeInValue : (isPayOut ? Math.abs(netDifference) : 0)
+            shopRefund: isBuybackOnly ? exchangeValue : (isPayOut ? Math.abs(netDifference) : 0)
         };
 
         // 5. Persist purchaseCollection (exchange doc)
@@ -3299,7 +3299,7 @@ const fullUpdateExchange = async (req, res) => {
                             attributes: variantSpec.attributes
                         } : {}),
                         barcode: nextImei1 || v.variantId || existingExchange.exchangeNo,
-                        purchasePrice: tradeInValue,
+                        purchasePrice: exchangeValue,
                         retailPrice: targetResalePrice,
                         mrp: targetResalePrice,
                         imeis: imeiList
@@ -3325,7 +3325,7 @@ const fullUpdateExchange = async (req, res) => {
                     hasImei,
                     totalImeis: imeiList.length,
                     variants: updatedPurchaseVariants,
-                    subtotal: tradeInValue,
+                    subtotal: exchangeValue,
                     extraCost: repairCost,
                     totalCost: totalInvestment,
                     paidAmount: purchasePaid,
@@ -3376,7 +3376,7 @@ const fullUpdateExchange = async (req, res) => {
                                 ? {
                                     ...b,
                                     supplierName: customerName,
-                                    purchasePrice: tradeInValue,
+                                    purchasePrice: exchangeValue,
                                     imeis: imeiList
                                 }
                                 : b
@@ -3390,7 +3390,7 @@ const fullUpdateExchange = async (req, res) => {
                             attributes: variantSpec.attributes
                         } : {}),
                         barcode: nextImei1 || v.variantId || existingExchange.exchangeNo,
-                        purchasePrice: tradeInValue,
+                        purchasePrice: exchangeValue,
                         retailPrice: targetResalePrice,
                         mrp: targetResalePrice,
                         imeis: imeiList,
@@ -3454,13 +3454,13 @@ const fullUpdateExchange = async (req, res) => {
                 returnStatus: linkedSale?.items?.[0]?.returnStatus ?? "none"
             };
 
-            const tradeInDevicePayload = {
+            const exchangeDevicePayload = {
                 productName,
                 variantTitle,
                 imei1: nextImei1,
                 imei2: nextImei2,
                 condition: "used",
-                tradeInValue,
+                exchangeValue,
                 purchaseInvoiceNo: existingExchange.exchangeNo || existingExchange.invoiceNo
             };
 
@@ -3476,7 +3476,7 @@ const fullUpdateExchange = async (req, res) => {
                                     address: customerAddress,
                                     nid: customerNid
                                 },
-                                tradeInDevice: tradeInDevicePayload,
+                                exchangeDevice: exchangeDevicePayload,
                                 updatedAt: now
                             }
                         }
@@ -3501,10 +3501,10 @@ const fullUpdateExchange = async (req, res) => {
                                 totalPayable: storePrice,
                                 totalCost: resolvedUnitCost,
                                 grossProfit: roundMoney(netSaleRev - resolvedUnitCost),
-                                tradeInCredit: tradeInValue,
+                                exchangeCredit: exchangeValue,
                                 cashPaid: totalCustomerPaid,
                                 shopPayout: totalShopPayout,
-                                tradeInDevice: tradeInDevicePayload,
+                                exchangeDevice: exchangeDevicePayload,
                                 paymentMethod: salePaymentMethod,
                                 payments: salePayments,
                                 paidAmount: salePaidAmount,
@@ -3541,10 +3541,10 @@ const fullUpdateExchange = async (req, res) => {
                     totalPayable: storePrice,
                     totalCost: resolvedUnitCost,
                     grossProfit: Math.round((storePrice - resolvedUnitCost) * 100) / 100,
-                    tradeInCredit: tradeInValue,
+                    exchangeCredit: exchangeValue,
                     cashPaid: totalCustomerPaid,
                     shopPayout: totalShopPayout,
-                    tradeInDevice: tradeInDevicePayload,
+                    exchangeDevice: exchangeDevicePayload,
                     paymentMethod: salePaymentMethod,
                     payments: salePayments,
                     paidAmount: salePaidAmount,
@@ -3605,13 +3605,13 @@ const deleteExchange = async (req, res) => {
             ? new ObjectId(existingExchange.productId)
             : null;
 
-        // 1. Block deletion if the inbound trade-in phone was already resold in another active sale
+        // 1. Block deletion if the inbound exchange phone was already resold in another active sale
         if (inboundProductId) {
             const resaleDoc = await findActiveInboundResale(salesCollection, inboundProductId);
             if (resaleDoc) {
                 return res.status(400).send({
                     success: false,
-                    message: `Cannot delete exchange because the trade-in device has already been sold (Sale #${resaleDoc.invoiceNo || resaleDoc._id}).`
+                    message: `Cannot delete exchange because the exchange device has already been sold (Sale #${resaleDoc.invoiceNo || resaleDoc._id}).`
                 });
             }
 
@@ -3619,7 +3619,7 @@ const deleteExchange = async (req, res) => {
             if (inboundProd && inboundProd.status === "sold") {
                 return res.status(400).send({
                     success: false,
-                    message: "Cannot delete exchange because the trade-in device is marked as sold."
+                    message: "Cannot delete exchange because the exchange device is marked as sold."
                 });
             }
         }
@@ -3645,7 +3645,7 @@ const deleteExchange = async (req, res) => {
             await salesCollection.deleteOne({ _id: linkedSale._id });
         }
 
-        // 3. Delete the inbound trade-in product created by this exchange
+        // 3. Delete the inbound exchange product created by this exchange
         if (inboundProductId) {
             await productCollection.deleteOne({ _id: inboundProductId, isExchange: true });
         }

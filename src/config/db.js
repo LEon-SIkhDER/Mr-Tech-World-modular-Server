@@ -24,7 +24,11 @@ function getCollections() {
             purchaseCollection: db.collection("purchases"),
             purchaseReturnCollection: db.collection("purchaseReturns"),
             supplierCollection: db.collection("suppliers"),
-            salesCollection: db.collection('sales')
+            salesCollection: db.collection('sales'),
+            userCollection: db.collection("user"),
+            accountCollection: db.collection("account"),
+            sessionCollection: db.collection("session"),
+            signupTokenCollection: db.collection("signupTokens")
         };
     }
     return collections;

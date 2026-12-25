@@ -4,7 +4,8 @@ function ensureIndexes({
     purchaseCollection,
     purchaseReturnCollection,
     supplierCollection,
-    salesCollection
+    salesCollection,
+    signupTokenCollection
 }) {
     // Ensure unique index on invoiceNo to guarantee mathematical non-duplication
     salesCollection.createIndex({ invoiceNo: 1 }, { unique: true }).catch(err => console.error("Error creating sales invoice index:", err));
@@ -63,6 +64,12 @@ function ensureIndexes({
     productCollection.createIndex({ "variants.batches.supplier": 1 }).catch(() => { });
     productCollection.createIndex({ supplierName: 1 }).catch(() => { });
     productCollection.createIndex({ supplier: 1 }).catch(() => { });
+    if (signupTokenCollection) {
+        signupTokenCollection.createIndex({ token: 1 }, { unique: true }).catch(err => console.error("Error creating signupToken index:", err));
+        signupTokenCollection.createIndex({ expiresAt: 1 }).catch(() => { });
+        signupTokenCollection.createIndex({ createdAt: -1 }).catch(() => { });
+        signupTokenCollection.createIndex({ status: 1 }).catch(() => { });
+    }
 }
 
 module.exports = ensureIndexes;

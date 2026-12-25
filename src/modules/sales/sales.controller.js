@@ -1,6 +1,7 @@
 const { ObjectId } = require('mongodb');
 const crypto = require('crypto');
 const { getCollections } = require('../../config/db');
+const { deductBatchCost, getBatchFallbackUnitCost } = require('../../utils/batchCost');
 
 const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
 
@@ -70,11 +71,13 @@ async function enrichSalesWithProfit(salesList, productCollection, purchaseColle
         const effectiveQty = Math.max(0, origQty - returnedQty);
         if (effectiveQty === 0) return 0;
 
-        if (hasSavedUnitCost(item)) {
-            return Number(item.costPrice) * effectiveQty;
-        }
         if (hasSavedTotalCost(item)) {
-            return (Number(item.totalCost) / origQty) * effectiveQty;
+            return effectiveQty === origQty
+                ? Math.round(Number(item.totalCost))
+                : Math.round((Number(item.totalCost) * effectiveQty) / origQty);
+        }
+        if (hasSavedUnitCost(item)) {
+            return Math.round(Number(item.costPrice) * effectiveQty);
         }
 
         if (!item?.productId) return 0;
@@ -100,37 +103,41 @@ async function enrichSalesWithProfit(salesList, productCollection, purchaseColle
                 (b) => Array.isArray(b.imeis) && b.imeis.some((bi) => itemImeis.includes(getImeiStr(bi)))
             );
             if (matchedBatch && Number(matchedBatch.purchasePrice) > 0) {
-                unitCost = Number(matchedBatch.purchasePrice);
+                unitCost = getBatchFallbackUnitCost(matchedBatch);
             }
         }
         if (unitCost === 0) {
             const firstPositiveBatch = batches.find((b) => (Number(b.purchasePrice) || 0) > 0);
-            unitCost = Number(firstPositiveBatch?.purchasePrice ?? matchedVariant?.purchasePrice ?? 0) || 0;
+            unitCost = firstPositiveBatch
+                ? getBatchFallbackUnitCost(firstPositiveBatch)
+                : Math.round(Number(matchedVariant?.purchasePrice ?? 0) || 0);
         }
 
         if (prod.isExchange && prod.exchangeNo) {
-            unitCost += fallbackExchangeRepairMap.get(prod.exchangeNo) || 0;
+            unitCost += Math.round(fallbackExchangeRepairMap.get(prod.exchangeNo) || 0);
         }
 
-        return unitCost * effectiveQty;
+        return Math.round(unitCost * effectiveQty);
     };
 
     let totalCost = 0;
     let totalProfit = 0;
 
     for (const sale of list) {
-        const netRevenue = Math.max(
-            0,
-            (Number(sale?.totalPayable) || 0) -
-                (Number(sale?.deliveryFee) || 0) -
-                (Number(sale?.refundAmount) || 0)
+        const netRevenue = Math.round(
+            Math.max(
+                0,
+                (Number(sale?.totalPayable) || 0) -
+                    (Number(sale?.deliveryFee) || 0) -
+                    (Number(sale?.refundAmount) || 0)
+            )
         );
         const items = Array.isArray(sale?.items) ? sale.items : [];
-        const saleCost = round2(items.reduce((sum, it) => sum + resolveItemCost(it), 0));
-        const saleProfit = round2(netRevenue - saleCost);
+        const saleCost = Math.round(items.reduce((sum, it) => sum + resolveItemCost(it), 0));
+        const saleProfit = Math.round(netRevenue - saleCost);
 
-        totalCost = round2(totalCost + saleCost);
-        totalProfit = round2(totalProfit + saleProfit);
+        totalCost = Math.round(totalCost + saleCost);
+        totalProfit = Math.round(totalProfit + saleProfit);
 
         if (sale?._id) {
             profitMap.set(sale._id.toString(), { totalCost: saleCost, grossProfit: saleProfit });
@@ -574,18 +581,21 @@ const getSaleById = async (req, res) => {
             return '';
         };
 
-        const netRevenue = Math.max(
-            0,
-            (Number(sale.totalPayable) || 0) -
-                (Number(sale.deliveryFee) || 0) -
-                (Number(sale.refundAmount) || 0)
+        const netRevenue = Math.round(
+            Math.max(
+                0,
+                (Number(sale.totalPayable) || 0) -
+                    (Number(sale.deliveryFee) || 0) -
+                    (Number(sale.refundAmount) || 0)
+            )
         );
-        const grossItemsSum = items.reduce(
-            (sum, it) => sum + (Number(it?.total ?? ((Number(it?.unitPrice) || 0) * (Number(it?.quantity) || 1))) || 0),
-            0
+        const rawLineTotals = items.map(
+            (it) => Number(it?.total ?? ((Number(it?.unitPrice) || 0) * (Number(it?.quantity) || 1))) || 0
         );
+        let remainingNetRev = netRevenue;
+        let remainingGrossSum = rawLineTotals.reduce((sum, v) => sum + v, 0);
 
-        const enrichedItems = items.map((item) => {
+        const enrichedItems = items.map((item, itemIdx) => {
             const prod = item?.productId ? productMap.get(item.productId.toString()) : null;
             const variants = Array.isArray(prod?.variants) ? prod.variants : [];
             const sVarId = String(item?.variantId || '').trim();
@@ -602,44 +612,77 @@ const getSaleById = async (req, res) => {
             const returnedQty = Math.max(0, Number(item?.returnedQuantity) || 0);
             const effectiveQty = Math.max(0, origQty - returnedQty);
 
-            let resolvedUnitCost = 0;
-            if (item?.costPrice !== undefined && item?.costPrice !== null && Number.isFinite(Number(item.costPrice))) {
-                resolvedUnitCost = Number(item.costPrice);
-            } else if (item?.totalCost !== undefined && item?.totalCost !== null && Number.isFinite(Number(item.totalCost))) {
-                resolvedUnitCost = Number(item.totalCost) / origQty;
-            } else if (matchedVariant) {
-                const batches = Array.isArray(matchedVariant.batches) ? matchedVariant.batches : [];
-                const itemImeis = Array.isArray(item?.imeis) ? item.imeis.map(getImeiStr).filter(Boolean) : [];
-                if (itemImeis.length > 0 && batches.length > 0) {
-                    const matchedBatch = batches.find(
-                        (b) => Array.isArray(b.imeis) && b.imeis.some((bi) => itemImeis.includes(getImeiStr(bi)))
-                    );
-                    if (matchedBatch && Number(matchedBatch.purchasePrice) > 0) {
-                        resolvedUnitCost = Number(matchedBatch.purchasePrice);
+            let resolvedTotalCost = 0;
+            if (effectiveQty > 0) {
+                if (item?.totalCost !== undefined && item?.totalCost !== null && Number.isFinite(Number(item.totalCost))) {
+                    resolvedTotalCost = effectiveQty === origQty
+                        ? Math.round(Number(item.totalCost))
+                        : Math.round((Number(item.totalCost) * effectiveQty) / origQty);
+                } else if (item?.costPrice !== undefined && item?.costPrice !== null && Number.isFinite(Number(item.costPrice))) {
+                    resolvedTotalCost = Math.round(Number(item.costPrice) * effectiveQty);
+                } else if (matchedVariant) {
+                    const batches = Array.isArray(matchedVariant.batches) ? matchedVariant.batches : [];
+                    const itemImeis = Array.isArray(item?.imeis) ? item.imeis.map(getImeiStr).filter(Boolean) : [];
+                    let fallbackUnit = 0;
+                    if (itemImeis.length > 0 && batches.length > 0) {
+                        const matchedBatch = batches.find(
+                            (b) => Array.isArray(b.imeis) && b.imeis.some((bi) => itemImeis.includes(getImeiStr(bi)))
+                        );
+                        if (matchedBatch && Number(matchedBatch.purchasePrice) > 0) {
+                            fallbackUnit = getBatchFallbackUnitCost(matchedBatch);
+                        }
                     }
-                }
-                if (resolvedUnitCost === 0) {
-                    const firstPositiveBatch = batches.find((b) => (Number(b.purchasePrice) || 0) > 0);
-                    resolvedUnitCost = Number(firstPositiveBatch?.purchasePrice ?? matchedVariant.purchasePrice ?? 0) || 0;
-                }
-                if (prod?.isExchange && prod?.exchangeNo) {
-                    resolvedUnitCost += exchangeRepairMap.get(prod.exchangeNo) || 0;
+                    if (fallbackUnit === 0) {
+                        const firstPositiveBatch = batches.find((b) => (Number(b.purchasePrice) || 0) > 0);
+                        fallbackUnit = firstPositiveBatch
+                            ? getBatchFallbackUnitCost(firstPositiveBatch)
+                            : Math.round(Number(matchedVariant.purchasePrice ?? 0) || 0);
+                    }
+                    if (prod?.isExchange && prod?.exchangeNo) {
+                        fallbackUnit += Math.round(exchangeRepairMap.get(prod.exchangeNo) || 0);
+                    }
+                    resolvedTotalCost = Math.round(fallbackUnit * effectiveQty);
                 }
             }
 
-            resolvedUnitCost = round2(resolvedUnitCost);
-            const resolvedTotalCost = round2(resolvedUnitCost * effectiveQty);
+            const resolvedUnitCost = effectiveQty > 0
+                ? Math.round(resolvedTotalCost / effectiveQty)
+                : Math.round(Number(item?.costPrice) || 0);
 
-            const rawLineTotal = Number(item?.total ?? ((Number(item?.unitPrice) || 0) * origQty)) || 0;
-            const lineNetRevenue = grossItemsSum > 0
-                ? round2((rawLineTotal / grossItemsSum) * netRevenue)
-                : round2(rawLineTotal);
-            const lineProfit = round2(lineNetRevenue - resolvedTotalCost);
+            const resolvedBaseUnitCost = item?.baseCostPrice !== undefined && item?.baseCostPrice !== null && Number.isFinite(Number(item.baseCostPrice))
+                ? Math.round(Number(item.baseCostPrice))
+                : undefined;
+            const resolvedTotalExtraCost = item?.totalExtraCost !== undefined && item?.totalExtraCost !== null && Number.isFinite(Number(item.totalExtraCost))
+                ? (effectiveQty === origQty
+                    ? Math.round(Number(item.totalExtraCost))
+                    : Math.round((Number(item.totalExtraCost) * effectiveQty) / origQty))
+                : undefined;
+            const resolvedExtraUnitCost = item?.extraUnitCost !== undefined && item?.extraUnitCost !== null && Number.isFinite(Number(item.extraUnitCost))
+                ? Math.round(Number(item.extraUnitCost))
+                : (resolvedTotalExtraCost !== undefined && effectiveQty > 0
+                    ? Math.round(resolvedTotalExtraCost / effectiveQty)
+                    : undefined);
+
+            const rawLineTotal = rawLineTotals[itemIdx] || 0;
+            let lineNetRevenue;
+            if (remainingGrossSum > 0) {
+                lineNetRevenue = itemIdx === items.length - 1 || rawLineTotal >= remainingGrossSum
+                    ? remainingNetRev
+                    : Math.round((remainingNetRev * rawLineTotal) / remainingGrossSum);
+                remainingNetRev = Math.max(0, remainingNetRev - lineNetRevenue);
+                remainingGrossSum = Math.max(0, remainingGrossSum - rawLineTotal);
+            } else {
+                lineNetRevenue = Math.round(rawLineTotal);
+            }
+            const lineProfit = Math.round(lineNetRevenue - resolvedTotalCost);
 
             return {
                 ...item,
                 resolvedUnitCost,
                 resolvedTotalCost,
+                ...(resolvedBaseUnitCost !== undefined ? { resolvedBaseUnitCost } : {}),
+                ...(resolvedExtraUnitCost !== undefined ? { resolvedExtraUnitCost } : {}),
+                ...(resolvedTotalExtraCost !== undefined ? { resolvedTotalExtraCost } : {}),
                 lineNetRevenue,
                 lineProfit,
                 resolvedImage: extractImage(item, prod, matchedVariant),
@@ -879,8 +922,10 @@ const createSale = async (req, res) => {
                 const soldQty = Math.max(1, Number(soldItem.quantity) || 1);
                 const soldImeiSet = new Set(extractImeiStrings(soldItem.imeis));
                 let deductedQty = 0;
-                let deductedBatchCost = 0;
-                let fallbackUnitCost = 0;
+                let deductedBaseCost = 0;
+                let deductedExtraCost = 0;
+                let fallbackBaseUnitCost = 0;
+                let fallbackEffectiveUnitCost = 0;
 
                 product.variants = product.variants.map((variant) => {
                     const soldVariantId = String(soldItem.variantId || '').trim();
@@ -898,40 +943,95 @@ const createSale = async (req, res) => {
                     if (!isMatch) return variant;
 
                     const firstPositiveBatch = (variant.batches || []).find((b) => (Number(b.purchasePrice) || 0) > 0);
-                    fallbackUnitCost = Number(firstPositiveBatch?.purchasePrice ?? variant.purchasePrice ?? 0) || 0;
+                    fallbackBaseUnitCost = Math.round(Number(firstPositiveBatch?.purchasePrice ?? variant.purchasePrice ?? 0) || 0);
+                    fallbackEffectiveUnitCost = firstPositiveBatch
+                        ? getBatchFallbackUnitCost(firstPositiveBatch)
+                        : fallbackBaseUnitCost;
 
                     // A. Deduct total quantity
                     const newQuantity = Math.max(0, (Number(variant.quantity) || 0) - soldQty);
 
-                    // B. Deduct from FIFO batches
+                    // B. Deduct from batches (Pass 1: exact IMEI-matched batches, Pass 2: FIFO for remaining)
+                    const filterBatchImeis = (batchImeis) =>
+                        Array.isArray(batchImeis) && soldImeiSet.size > 0
+                            ? batchImeis.filter((bi) => {
+                                  const im1 = typeof bi === 'object' ? (bi.imei1 || '') : String(bi || '');
+                                  const im2 = typeof bi === 'object' ? (bi.imei2 || '') : '';
+                                  return (!im1 || !soldImeiSet.has(im1.trim().toLowerCase())) &&
+                                      (!im2 || !soldImeiSet.has(im2.trim().toLowerCase()));
+                              })
+                            : batchImeis;
+
                     let qtyToDeduct = soldQty;
-                    const updatedBatches = (variant.batches || []).map((batch) => {
-                        if (qtyToDeduct <= 0) return batch;
-                        const available = Number(batch.remainingQuantity) || 0;
-                        if (available <= 0) return batch;
+                    const workingBatches = (variant.batches || []).map((b) => ({ ...b }));
 
-                        const deducted = Math.min(available, qtyToDeduct);
-                        qtyToDeduct -= deducted;
-                        deductedQty += deducted;
-                        deductedBatchCost += deducted * (Number(batch.purchasePrice) || 0);
-                        const newRemaining = available - deducted;
+                    // Pass 1: IMEI-exact batch deduction
+                    if (soldImeiSet.size > 0) {
+                        for (let bIdx = 0; bIdx < workingBatches.length; bIdx++) {
+                            if (qtyToDeduct <= 0) break;
+                            const batch = workingBatches[bIdx];
+                            const available = Number(batch.remainingQuantity) || 0;
+                            if (available <= 0 || !Array.isArray(batch.imeis) || batch.imeis.length === 0) continue;
 
-                        let batchImeis = batch.imeis;
-                        if (Array.isArray(batchImeis) && soldImeiSet.size > 0) {
-                            batchImeis = batchImeis.filter((bi) => {
+                            const matchedCount = batch.imeis.reduce((cnt, bi) => {
                                 const im1 = typeof bi === 'object' ? (bi.imei1 || '') : String(bi || '');
                                 const im2 = typeof bi === 'object' ? (bi.imei2 || '') : '';
-                                return (!im1 || !soldImeiSet.has(im1.trim().toLowerCase())) &&
-                                    (!im2 || !soldImeiSet.has(im2.trim().toLowerCase()));
-                            });
-                        }
+                                const hit = (im1 && soldImeiSet.has(im1.trim().toLowerCase())) ||
+                                    (im2 && soldImeiSet.has(im2.trim().toLowerCase()));
+                                return cnt + (hit ? 1 : 0);
+                            }, 0);
 
-                        return {
-                            ...batch,
-                            remainingQuantity: newRemaining,
-                            ...(batchImeis !== undefined ? { imeis: batchImeis } : {})
-                        };
-                    });
+                            if (matchedCount <= 0) continue;
+
+                            const step = deductBatchCost(batch, Math.min(matchedCount, qtyToDeduct));
+                            qtyToDeduct -= step.deducted;
+                            deductedQty += step.deducted;
+                            deductedBaseCost += step.baseCost;
+                            deductedExtraCost += step.extraCost;
+
+                            workingBatches[bIdx] = {
+                                ...batch,
+                                remainingQuantity: step.nextRemainingQuantity,
+                                ...(batch.remainingExtraCost !== undefined || batch.allocatedExtraCost !== undefined
+                                    ? { remainingExtraCost: step.nextRemainingExtraCost }
+                                    : {}),
+                                imeis: filterBatchImeis(batch.imeis)
+                            };
+                        }
+                    }
+
+                    // Pass 2: FIFO deduction for remaining qty
+                    for (let bIdx = 0; bIdx < workingBatches.length; bIdx++) {
+                        const batch = workingBatches[bIdx];
+                        if (qtyToDeduct > 0) {
+                            const available = Number(batch.remainingQuantity) || 0;
+                            if (available > 0) {
+                                const step = deductBatchCost(batch, qtyToDeduct);
+                                qtyToDeduct -= step.deducted;
+                                deductedQty += step.deducted;
+                                deductedBaseCost += step.baseCost;
+                                deductedExtraCost += step.extraCost;
+
+                                workingBatches[bIdx] = {
+                                    ...batch,
+                                    remainingQuantity: step.nextRemainingQuantity,
+                                    ...(batch.remainingExtraCost !== undefined || batch.allocatedExtraCost !== undefined
+                                        ? { remainingExtraCost: step.nextRemainingExtraCost }
+                                        : {}),
+                                    ...(batch.imeis !== undefined ? { imeis: filterBatchImeis(batch.imeis) } : {})
+                                };
+                                continue;
+                            }
+                        }
+                        if (soldImeiSet.size > 0 && Array.isArray(batch.imeis)) {
+                            workingBatches[bIdx] = {
+                                ...batch,
+                                imeis: filterBatchImeis(batch.imeis)
+                            };
+                        }
+                    }
+
+                    const updatedBatches = workingBatches;
 
                     // C. Remove sold IMEIs from variant.imeis
                     let remainingImeis = variant.imeis;
@@ -954,12 +1054,20 @@ const createSale = async (req, res) => {
                 });
 
                 const remainingUnbatchedQty = Math.max(0, soldQty - deductedQty);
-                let totalItemCost = deductedBatchCost + remainingUnbatchedQty * fallbackUnitCost;
+                const totalBaseCost = Math.round(deductedBaseCost + remainingUnbatchedQty * fallbackBaseUnitCost);
+                let totalExtraCost = Math.round(
+                    deductedExtraCost + remainingUnbatchedQty * Math.max(0, fallbackEffectiveUnitCost - fallbackBaseUnitCost)
+                );
                 if (product.isExchange && product.exchangeNo) {
-                    totalItemCost += (exchangeRepairCostMap.get(product.exchangeNo) || 0) * soldQty;
+                    totalExtraCost += Math.round((exchangeRepairCostMap.get(product.exchangeNo) || 0) * soldQty);
                 }
-                soldItem.totalCost = Math.round(totalItemCost * 100) / 100;
-                soldItem.costPrice = Math.round((totalItemCost / soldQty) * 100) / 100;
+                const totalItemCost = Math.round(totalBaseCost + totalExtraCost);
+                soldItem.baseCostPrice = Math.round(totalBaseCost / soldQty);
+                soldItem.totalBaseCost = totalBaseCost;
+                soldItem.extraUnitCost = Math.round(totalExtraCost / soldQty);
+                soldItem.totalExtraCost = totalExtraCost;
+                soldItem.totalCost = totalItemCost;
+                soldItem.costPrice = Math.round(totalItemCost / soldQty);
             }
 
             const bulkOperations = [];
@@ -986,16 +1094,18 @@ const createSale = async (req, res) => {
 
         // 3. Save sale invoice record in salesCollection
         const saleTotalCost = Math.round(
-            saleData.items.reduce((sum, it) => sum + (Number(it.totalCost) || 0), 0) * 100
-        ) / 100;
-        const netSaleRevenue = Math.max(
-            0,
-            (Number(saleData.totalPayable) || 0) -
-                (Number(saleData.deliveryFee) || 0) -
-                (Number(saleData.refundAmount) || 0)
+            saleData.items.reduce((sum, it) => sum + (Number(it.totalCost) || 0), 0)
+        );
+        const netSaleRevenue = Math.round(
+            Math.max(
+                0,
+                (Number(saleData.totalPayable) || 0) -
+                    (Number(saleData.deliveryFee) || 0) -
+                    (Number(saleData.refundAmount) || 0)
+            )
         );
         saleData.totalCost = saleTotalCost;
-        saleData.grossProfit = Math.round((netSaleRevenue - saleTotalCost) * 100) / 100;
+        saleData.grossProfit = Math.round(netSaleRevenue - saleTotalCost);
 
         let result;
         try {

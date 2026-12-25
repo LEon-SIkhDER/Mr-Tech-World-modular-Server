@@ -750,6 +750,9 @@ const createPurchaseReturn = async (req, res) => {
                 0,
                 (Number(prodBatch.remainingQuantity) || 0) - returnQty
             );
+            if (prodBatch.remainingQuantity === 0 && (Number(prodBatch.remainingExtraCost) || 0) > 0) {
+                prodBatch.remainingExtraCost = 0;
+            }
             prodBatch.returnedQuantity =
                 (Number(prodBatch.returnedQuantity) || 0) + returnQty;
             prodBatch.updatedAt = new Date();

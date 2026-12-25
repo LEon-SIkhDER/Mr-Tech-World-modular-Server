@@ -1,6 +1,11 @@
 const { ObjectId } = require('mongodb');
 const { getCollections } = require('../../config/db');
 const { generateVariantId, generatePaymentId } = require('../../utils/idGenerators');
+const {
+    calcPurchaseExtraPool,
+    allocateExtraAcrossVariants,
+    reconcileBatchExtraOnPurchaseEdit
+} = require('../../utils/batchCost');
 
 const getPurchases = async (req, res) => {
     const { purchaseCollection } = getCollections();
@@ -587,6 +592,19 @@ const createPurchase = async (req, res) => {
             ? Number(data.totalCost)
             : subtotal + (includeShippingInTotal ? shippingCost : 0) + (includeExtraInTotal ? extraCost : 0);
 
+        const totalExtraPool = calcPurchaseExtraPool({
+            isExchange: data.isExchange,
+            purchaseType,
+            shippingCost,
+            extraCost
+        });
+        const variantExtraShares = allocateExtraAcrossVariants(purchasedVariants, totalExtraPool);
+        for (let idx = 0; idx < purchasedVariants.length; idx++) {
+            purchasedVariants[idx].batchId = purchasedVariants[idx].batchId || new ObjectId().toString();
+            purchasedVariants[idx].allocatedExtraCost = variantExtraShares[idx] || 0;
+        }
+        data.variants = purchasedVariants;
+
         data.totalQuantity = totalQty;
         data.subtotal = subtotal;
         data.shippingCost = shippingCost;
@@ -669,13 +687,17 @@ const createPurchase = async (req, res) => {
                 const incomingPrice = Number(incoming.purchasePrice) || 0;
                 const incomingImeis = Array.isArray(incoming.imeis) ? incoming.imeis : [];
 
+                const incomingAllocatedExtra = Math.round(Math.max(0, Number(incoming.allocatedExtraCost) || 0));
+
                 const newBatch = {
-                    batchId: new ObjectId().toString(),
+                    batchId: incoming.batchId || new ObjectId().toString(),
                     invoiceNo: data.invoiceNo || (purchaseType === "exchange" ? data.exchangeNo : "") || "",
                     supplierId: supplierId || null,
                     supplierName: supplierName,
                     supplierType: supplierType,
                     purchasePrice: incomingPrice,
+                    allocatedExtraCost: incomingAllocatedExtra,
+                    remainingExtraCost: incomingQty > 0 ? incomingAllocatedExtra : 0,
                     receivedQuantity: incomingQty,
                     remainingQuantity: incomingQty,
                     imeis: incomingImeis,
@@ -1093,13 +1115,28 @@ const updatePurchase = async (req, res) => {
                     };
                 })
             )
-            : oldVariants;
+            : oldVariants.map((v) => ({ ...v }));
+
+        const shippingCost = data.shippingCost !== undefined ? (Number(data.shippingCost) || 0) : (Number(existingPurchase.shippingCost) || 0);
+        const extraCost = data.extraCost !== undefined ? (Number(data.extraCost) || 0) : (Number(existingPurchase.extraCost) || 0);
+        const totalExtraPool = calcPurchaseExtraPool({
+            isExchange: updatedFields.isExchange,
+            purchaseType: effectivePurchaseType,
+            shippingCost,
+            extraCost
+        });
+        const variantExtraShares = allocateExtraAcrossVariants(nextVariants, totalExtraPool);
+        for (let idx = 0; idx < nextVariants.length; idx++) {
+            nextVariants[idx].allocatedExtraCost = variantExtraShares[idx] || 0;
+        }
 
         // 4. Sync with productCollection (when variants, productId, or batch metadata changed)
+        const extraFeesChanged = data.shippingCost !== undefined || data.extraCost !== undefined;
         const batchMetaChanged =
             data.invoiceNo !== undefined ||
             data.purchaseDate !== undefined ||
-            hasSupplierUpdate;
+            hasSupplierUpdate ||
+            extraFeesChanged;
 
         if (variantsProvided || productChanged || batchMetaChanged) {
             const batchInvoiceNo = effectiveInvoiceNo || (effectivePurchaseType === "exchange" ? effectiveExchangeNo : "") || "";
@@ -1180,6 +1217,7 @@ const updatePurchase = async (req, res) => {
                         const batchId = incoming.batchId || new ObjectId().toString();
                         incoming.batchId = batchId;
 
+                        const incomingAllocatedExtra = Math.round(Math.max(0, Number(incoming.allocatedExtraCost) || 0));
                         const newBatch = {
                             batchId,
                             invoiceNo: batchInvoiceNo,
@@ -1187,6 +1225,8 @@ const updatePurchase = async (req, res) => {
                             supplierName: effectiveSupplierName,
                             supplierType: effectiveSupplierType,
                             purchasePrice: Number(incoming.purchasePrice) || 0,
+                            allocatedExtraCost: incomingAllocatedExtra,
+                            remainingExtraCost: incomingQty > 0 ? incomingAllocatedExtra : 0,
                             receivedQuantity: incomingQty,
                             remainingQuantity: incomingQty,
                             imeis: incoming.imeis,
@@ -1332,6 +1372,14 @@ const updatePurchase = async (req, res) => {
                                     }
                                 }
 
+                                const nextRecQty = variantsProvided ? newQty : oldReceived;
+                                const nextRemQty = variantsProvided ? Math.max(0, newQty - soldQty) : oldRemaining;
+                                const reconciledExtra = reconcileBatchExtraOnPurchaseEdit(
+                                    oldBatch,
+                                    incoming.allocatedExtraCost,
+                                    nextRecQty,
+                                    nextRemQty
+                                );
                                 const updatedBatch = {
                                     ...oldBatch,
                                     invoiceNo: batchInvoiceNo,
@@ -1339,8 +1387,9 @@ const updatePurchase = async (req, res) => {
                                     supplierName: effectiveSupplierName,
                                     supplierType: effectiveSupplierType,
                                     purchasePrice: Number(incoming.purchasePrice) || 0,
-                                    receivedQuantity: variantsProvided ? newQty : oldReceived,
-                                    remainingQuantity: variantsProvided ? Math.max(0, newQty - soldQty) : oldRemaining,
+                                    ...reconciledExtra,
+                                    receivedQuantity: nextRecQty,
+                                    remainingQuantity: nextRemQty,
                                     imeis: nextBatchImeis,
                                     purchaseDate: batchDateObj,
                                     updatedAt: new Date()
@@ -1366,6 +1415,7 @@ const updatePurchase = async (req, res) => {
                                 const newQty = Number(incoming.quantity) || 0;
                                 const batchId = incoming.batchId || new ObjectId().toString();
                                 incoming.batchId = batchId;
+                                const incomingAllocatedExtra = Math.round(Math.max(0, Number(incoming.allocatedExtraCost) || 0));
                                 const newBatch = {
                                     batchId,
                                     invoiceNo: batchInvoiceNo,
@@ -1373,6 +1423,8 @@ const updatePurchase = async (req, res) => {
                                     supplierName: effectiveSupplierName,
                                     supplierType: effectiveSupplierType,
                                     purchasePrice: Number(incoming.purchasePrice) || 0,
+                                    allocatedExtraCost: incomingAllocatedExtra,
+                                    remainingExtraCost: newQty > 0 ? incomingAllocatedExtra : 0,
                                     receivedQuantity: newQty,
                                     remainingQuantity: newQty,
                                     imeis: incoming.imeis,
@@ -1397,6 +1449,7 @@ const updatePurchase = async (req, res) => {
                             const newQty = Number(incoming.quantity) || 0;
                             const batchId = incoming.batchId || new ObjectId().toString();
                             incoming.batchId = batchId;
+                            const incomingAllocatedExtra = Math.round(Math.max(0, Number(incoming.allocatedExtraCost) || 0));
                             const newBatch = {
                                 batchId,
                                 invoiceNo: batchInvoiceNo,
@@ -1404,6 +1457,8 @@ const updatePurchase = async (req, res) => {
                                 supplierName: effectiveSupplierName,
                                 supplierType: effectiveSupplierType,
                                 purchasePrice: Number(incoming.purchasePrice) || 0,
+                                allocatedExtraCost: incomingAllocatedExtra,
+                                remainingExtraCost: newQty > 0 ? incomingAllocatedExtra : 0,
                                 receivedQuantity: newQty,
                                 remainingQuantity: newQty,
                                 imeis: incoming.imeis,
@@ -1492,7 +1547,7 @@ const updatePurchase = async (req, res) => {
             }
         }
 
-        if (variantsProvided) {
+        if (variantsProvided || extraFeesChanged) {
             updatedFields.variants = nextVariants;
         }
 
@@ -1508,8 +1563,6 @@ const updatePurchase = async (req, res) => {
             if (Array.isArray(v.imeis)) totalImeis += v.imeis.length;
         }
 
-        const shippingCost = data.shippingCost !== undefined ? (Number(data.shippingCost) || 0) : (Number(existingPurchase.shippingCost) || 0);
-        const extraCost = data.extraCost !== undefined ? (Number(data.extraCost) || 0) : (Number(existingPurchase.extraCost) || 0);
         const includeShippingInTotal = data.includeShippingInTotal !== undefined ? data.includeShippingInTotal === true : existingPurchase.includeShippingInTotal === true;
         const includeExtraInTotal = data.includeExtraInTotal !== undefined ? data.includeExtraInTotal === true : existingPurchase.includeExtraInTotal === true;
 

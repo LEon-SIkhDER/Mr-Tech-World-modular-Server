@@ -2,6 +2,7 @@ const { ObjectId } = require('mongodb');
 const crypto = require('crypto');
 const { getCollections } = require('../../config/db');
 const { generateVariantId } = require('../../utils/idGenerators');
+const { deductBatchCost, getBatchFallbackUnitCost } = require('../../utils/batchCost');
 
 // Shared exchange base matcher & enrichment pipeline (joins linked outbound sale & live inbound product)
 const baseExchangeMatch = {
@@ -89,17 +90,19 @@ async function resolveStoreUnitFallbackCost(purchaseCollection, storeProduct, va
                 b.imeis.some((im) => getImeiVal(im) === imeiStr)
         );
         if (matchedBatch) {
-            baseCost = Number(matchedBatch.purchasePrice) || 0;
+            baseCost = getBatchFallbackUnitCost(matchedBatch);
         }
     }
 
     if (baseCost <= 0) {
         const firstPositiveBatch = batches.find((b) => (Number(b.purchasePrice) || 0) > 0);
-        baseCost = Number(firstPositiveBatch?.purchasePrice ?? v.purchasePrice ?? 0) || 0;
+        baseCost = firstPositiveBatch
+            ? getBatchFallbackUnitCost(firstPositiveBatch)
+            : Math.round(Number(v.purchasePrice ?? 0) || 0);
     }
 
     const repairAddon = await resolveExchangeRepairAddon(purchaseCollection, storeProduct);
-    return roundMoney(baseCost + repairAddon);
+    return Math.round(baseCost + repairAddon);
 }
 
 async function findActiveInboundResale(salesCollection, inboundProductId) {
@@ -1885,6 +1888,8 @@ const createExchange = async (req, res) => {
 
             if (storeProduct && Array.isArray(storeProduct.variants)) {
                 let soldImei = null;
+                let soldBaseCost = 0;
+                let soldExtraCost = 0;
                 let soldBatchCost = null;
                 const updatedVariants = storeProduct.variants.map((v, vIdx) => {
                     if (vIdx !== matchedTargetVariantIndex) return v;
@@ -1893,7 +1898,10 @@ const createExchange = async (req, res) => {
                     const batches = Array.isArray(v.batches) ? v.batches : [];
                     let updatedBatches = batches;
                     const firstPositiveBatch = batches.find((b) => (Number(b.purchasePrice) || 0) > 0);
-                    const fallbackVariantCost = Number(firstPositiveBatch?.purchasePrice ?? v.purchasePrice ?? 0) || 0;
+                    const fallbackBaseCost = Math.round(Number(firstPositiveBatch?.purchasePrice ?? v.purchasePrice ?? 0) || 0);
+                    const fallbackVariantCost = firstPositiveBatch
+                        ? getBatchFallbackUnitCost(firstPositiveBatch)
+                        : fallbackBaseCost;
 
                     if (requestedImei1) {
                         // Deduct the specific batch containing the selected IMEI
@@ -1911,11 +1919,22 @@ const createExchange = async (req, res) => {
                                 if (bIdx !== imeiBatchIdx) return batch;
                                 const matchedInBatch = batch.imeis.find((im) => getImeiVal(im) === requestedImei1);
                                 soldImei = matchedInBatch || requestedImeiObj;
-                                soldBatchCost = Number(batch.purchasePrice) || fallbackVariantCost;
-                                const avail = Number(batch.remainingQuantity) || 0;
+                                const step = deductBatchCost(batch, 1);
+                                if (step.deducted > 0) {
+                                    soldBaseCost = step.baseCost;
+                                    soldExtraCost = step.extraCost;
+                                    soldBatchCost = step.totalCost;
+                                } else {
+                                    soldBaseCost = Math.round(Number(batch.purchasePrice) || fallbackBaseCost);
+                                    soldBatchCost = getBatchFallbackUnitCost(batch) || fallbackVariantCost;
+                                    soldExtraCost = Math.max(0, soldBatchCost - soldBaseCost);
+                                }
                                 return {
                                     ...batch,
-                                    remainingQuantity: Math.max(0, avail - 1),
+                                    remainingQuantity: step.nextRemainingQuantity,
+                                    ...(batch.remainingExtraCost !== undefined || batch.allocatedExtraCost !== undefined
+                                        ? { remainingExtraCost: step.nextRemainingExtraCost }
+                                        : {}),
                                     imeis: batch.imeis.filter((im) => getImeiVal(im) !== requestedImei1)
                                 };
                             });
@@ -1927,8 +1946,17 @@ const createExchange = async (req, res) => {
                                 const avail = Number(batch.remainingQuantity) || 0;
                                 if (avail <= 0) return batch;
                                 remainingToDeduct -= 1;
-                                soldBatchCost = Number(batch.purchasePrice) || fallbackVariantCost;
-                                return { ...batch, remainingQuantity: avail - 1 };
+                                const step = deductBatchCost(batch, 1);
+                                soldBaseCost = step.baseCost;
+                                soldExtraCost = step.extraCost;
+                                soldBatchCost = step.totalCost;
+                                return {
+                                    ...batch,
+                                    remainingQuantity: step.nextRemainingQuantity,
+                                    ...(batch.remainingExtraCost !== undefined || batch.allocatedExtraCost !== undefined
+                                        ? { remainingExtraCost: step.nextRemainingExtraCost }
+                                        : {})
+                                };
                             });
                             soldImei = requestedImeiObj;
                         }
@@ -1941,24 +1969,37 @@ const createExchange = async (req, res) => {
                             if (avail <= 0) return batch;
 
                             remainingToDeduct -= 1;
-                            soldBatchCost = Number(batch.purchasePrice) || fallbackVariantCost;
-                            const newRem = avail - 1;
+                            const step = deductBatchCost(batch, 1);
+                            soldBaseCost = step.baseCost;
+                            soldExtraCost = step.extraCost;
+                            soldBatchCost = step.totalCost;
 
                             if (Array.isArray(batch.imeis) && batch.imeis.length > 0 && !soldImei) {
                                 soldImei = batch.imeis[0];
                                 return {
                                     ...batch,
-                                    remainingQuantity: newRem,
+                                    remainingQuantity: step.nextRemainingQuantity,
+                                    ...(batch.remainingExtraCost !== undefined || batch.allocatedExtraCost !== undefined
+                                        ? { remainingExtraCost: step.nextRemainingExtraCost }
+                                        : {}),
                                     imeis: batch.imeis.slice(1)
                                 };
                             }
 
-                            return { ...batch, remainingQuantity: newRem };
+                            return {
+                                ...batch,
+                                remainingQuantity: step.nextRemainingQuantity,
+                                ...(batch.remainingExtraCost !== undefined || batch.allocatedExtraCost !== undefined
+                                    ? { remainingExtraCost: step.nextRemainingExtraCost }
+                                    : {})
+                            };
                         });
                     }
 
                     if (soldBatchCost === null) {
+                        soldBaseCost = fallbackBaseCost;
                         soldBatchCost = fallbackVariantCost;
+                        soldExtraCost = Math.max(0, soldBatchCost - soldBaseCost);
                     }
 
                     let updatedImeis = v.imeis;
@@ -1991,8 +2032,9 @@ const createExchange = async (req, res) => {
                 const salePaymentStatus = customerDue <= 0 ? "paid" : (totalSettledPaid > 0 ? "partial" : "due");
                 const salePaymentMethod = customerPaidAmount > 0 ? `Split (Exchange + ${selectedCashMethod})` : "Exchange";
 
-                const repairAddon = await resolveExchangeRepairAddon(purchaseCollection, storeProduct);
-                const resolvedUnitCost = roundMoney((Number(soldBatchCost) || 0) + repairAddon);
+                const repairAddon = Math.round(await resolveExchangeRepairAddon(purchaseCollection, storeProduct));
+                const totalItemExtraCost = Math.round(soldExtraCost + repairAddon);
+                const resolvedUnitCost = Math.round((Number(soldBatchCost) || 0) + repairAddon);
                 const saleDoc = {
                     invoiceNo: saleInvoiceNo,
                     isExchange: true,
@@ -2019,6 +2061,10 @@ const createExchange = async (req, res) => {
                             barcode: data.targetProduct.barcode || "",
                             priceType: "mrp",
                             unitPrice: subtotalPrice,
+                            baseCostPrice: Math.round(soldBaseCost),
+                            totalBaseCost: Math.round(soldBaseCost),
+                            extraUnitCost: totalItemExtraCost,
+                            totalExtraCost: totalItemExtraCost,
                             costPrice: resolvedUnitCost,
                             totalCost: resolvedUnitCost,
                             quantity: 1,
@@ -2039,7 +2085,7 @@ const createExchange = async (req, res) => {
                     deliveryFee: 0,
                     totalPayable: storePrice,
                     totalCost: resolvedUnitCost,
-                    grossProfit: Math.round((storePrice - resolvedUnitCost) * 100) / 100,
+                    grossProfit: Math.round(storePrice - resolvedUnitCost),
 
                     exchangeCredit: exchangeValue,
                     cashPaid: customerPaidAmount,
@@ -2188,9 +2234,22 @@ async function restoreSoldItemsToInventory(productCollection, soldItems, now) {
                             batchImeis.push(sIm);
                         }
                     }
+                    const restoredExtra = !storeProd.isExchange
+                        ? Math.round(Math.max(0, Number(soldItem.totalExtraCost) || 0))
+                        : 0;
+                    const maxAlloc = targetBatch.allocatedExtraCost !== undefined && targetBatch.allocatedExtraCost !== null
+                        ? Math.round(Math.max(0, Number(targetBatch.allocatedExtraCost) || 0))
+                        : Infinity;
+                    const nextRemExtra = Math.min(
+                        maxAlloc,
+                        Math.round(Math.max(0, Number(targetBatch.remainingExtraCost) || 0)) + restoredExtra
+                    );
                     updatedBatches[bIdx] = {
                         ...targetBatch,
                         remainingQuantity: (Number(targetBatch.remainingQuantity) || 0) + restoreQty,
+                        ...(targetBatch.allocatedExtraCost !== undefined || restoredExtra > 0
+                            ? { remainingExtraCost: nextRemExtra }
+                            : {}),
                         imeis: batchImeis
                     };
                 }
@@ -2996,11 +3055,17 @@ const fullUpdateExchange = async (req, res) => {
 
         // 2. Execute inventory reconciliation if store unit changed
         let soldImei = isSameStoreUnit ? (prevOutImeiObj || rawNextImei) : null;
+        let soldBaseCost = 0;
+        let soldExtraCost = 0;
         let soldBatchCost = null;
         if (isSameStoreUnit) {
-            const prevSavedCost = Number(prevItem?.costPrice ?? prevItem?.totalCost);
+            const prevSavedCost = Number(prevItem?.totalCost ?? prevItem?.costPrice);
             if (Number.isFinite(prevSavedCost) && prevSavedCost > 0) {
-                soldBatchCost = prevSavedCost;
+                soldBatchCost = Math.round(prevSavedCost);
+                soldExtraCost = Math.round(Math.max(0, Number(prevItem?.totalExtraCost ?? prevItem?.extraUnitCost ?? 0) || 0));
+                soldBaseCost = prevItem?.baseCostPrice !== undefined && prevItem?.baseCostPrice !== null
+                    ? Math.round(Number(prevItem.baseCostPrice))
+                    : Math.max(0, soldBatchCost - soldExtraCost);
             } else {
                 soldBatchCost = await resolveStoreUnitFallbackCost(
                     purchaseCollection,
@@ -3009,6 +3074,8 @@ const fullUpdateExchange = async (req, res) => {
                     prevOutImei1,
                     getImeiVal
                 );
+                soldBaseCost = soldBatchCost;
+                soldExtraCost = 0;
             }
         }
 
@@ -3026,7 +3093,10 @@ const fullUpdateExchange = async (req, res) => {
                     const batches = Array.isArray(v.batches) ? v.batches : [];
                     let updatedBatches = batches;
                     const firstPositiveBatch = batches.find((b) => (Number(b.purchasePrice) || 0) > 0);
-                    const fallbackVariantCost = Number(firstPositiveBatch?.purchasePrice ?? v.purchasePrice ?? 0) || 0;
+                    const fallbackBaseCost = Math.round(Number(firstPositiveBatch?.purchasePrice ?? v.purchasePrice ?? 0) || 0);
+                    const fallbackVariantCost = firstPositiveBatch
+                        ? getBatchFallbackUnitCost(firstPositiveBatch)
+                        : fallbackBaseCost;
 
                     if (nextOutImei1) {
                         let imeiBatchIdx = batches.findIndex(
@@ -3043,11 +3113,22 @@ const fullUpdateExchange = async (req, res) => {
                                 if (bIdx !== imeiBatchIdx) return batch;
                                 const matchedInBatch = batch.imeis.find((im) => getImeiVal(im) === nextOutImei1);
                                 soldImei = matchedInBatch || requestedImeiObj;
-                                soldBatchCost = Number(batch.purchasePrice) || fallbackVariantCost;
-                                const avail = Number(batch.remainingQuantity) || 0;
+                                const step = deductBatchCost(batch, 1);
+                                if (step.deducted > 0) {
+                                    soldBaseCost = step.baseCost;
+                                    soldExtraCost = step.extraCost;
+                                    soldBatchCost = step.totalCost;
+                                } else {
+                                    soldBaseCost = Math.round(Number(batch.purchasePrice) || fallbackBaseCost);
+                                    soldBatchCost = getBatchFallbackUnitCost(batch) || fallbackVariantCost;
+                                    soldExtraCost = Math.max(0, soldBatchCost - soldBaseCost);
+                                }
                                 return {
                                     ...batch,
-                                    remainingQuantity: Math.max(0, avail - 1),
+                                    remainingQuantity: step.nextRemainingQuantity,
+                                    ...(batch.remainingExtraCost !== undefined || batch.allocatedExtraCost !== undefined
+                                        ? { remainingExtraCost: step.nextRemainingExtraCost }
+                                        : {}),
                                     imeis: batch.imeis.filter((im) => getImeiVal(im) !== nextOutImei1)
                                 };
                             });
@@ -3058,8 +3139,17 @@ const fullUpdateExchange = async (req, res) => {
                                 const avail = Number(batch.remainingQuantity) || 0;
                                 if (avail <= 0) return batch;
                                 remainingToDeduct -= 1;
-                                soldBatchCost = Number(batch.purchasePrice) || fallbackVariantCost;
-                                return { ...batch, remainingQuantity: avail - 1 };
+                                const step = deductBatchCost(batch, 1);
+                                soldBaseCost = step.baseCost;
+                                soldExtraCost = step.extraCost;
+                                soldBatchCost = step.totalCost;
+                                return {
+                                    ...batch,
+                                    remainingQuantity: step.nextRemainingQuantity,
+                                    ...(batch.remainingExtraCost !== undefined || batch.allocatedExtraCost !== undefined
+                                        ? { remainingExtraCost: step.nextRemainingExtraCost }
+                                        : {})
+                                };
                             });
                             soldImei = requestedImeiObj;
                         }
@@ -3070,22 +3160,35 @@ const fullUpdateExchange = async (req, res) => {
                             const avail = Number(batch.remainingQuantity) || 0;
                             if (avail <= 0) return batch;
                             remainingToDeduct -= 1;
-                            soldBatchCost = Number(batch.purchasePrice) || fallbackVariantCost;
-                            const newRem = avail - 1;
+                            const step = deductBatchCost(batch, 1);
+                            soldBaseCost = step.baseCost;
+                            soldExtraCost = step.extraCost;
+                            soldBatchCost = step.totalCost;
                             if (Array.isArray(batch.imeis) && batch.imeis.length > 0 && !soldImei) {
                                 soldImei = batch.imeis[0];
                                 return {
                                     ...batch,
-                                    remainingQuantity: newRem,
+                                    remainingQuantity: step.nextRemainingQuantity,
+                                    ...(batch.remainingExtraCost !== undefined || batch.allocatedExtraCost !== undefined
+                                        ? { remainingExtraCost: step.nextRemainingExtraCost }
+                                        : {}),
                                     imeis: batch.imeis.slice(1)
                                 };
                             }
-                            return { ...batch, remainingQuantity: newRem };
+                            return {
+                                ...batch,
+                                remainingQuantity: step.nextRemainingQuantity,
+                                ...(batch.remainingExtraCost !== undefined || batch.allocatedExtraCost !== undefined
+                                    ? { remainingExtraCost: step.nextRemainingExtraCost }
+                                    : {})
+                            };
                         });
                     }
 
                     if (soldBatchCost === null) {
+                        soldBaseCost = fallbackBaseCost;
                         soldBatchCost = fallbackVariantCost;
+                        soldExtraCost = Math.max(0, soldBatchCost - soldBaseCost);
                     }
 
                     let updatedImeis = v.imeis;
@@ -3109,8 +3212,9 @@ const fullUpdateExchange = async (req, res) => {
                     { $set: { variants: updatedVariants, quantity: totalStock, updatedAt: now } }
                 );
 
-                const repairAddon = await resolveExchangeRepairAddon(purchaseCollection, storeProduct);
-                soldBatchCost = roundMoney((Number(soldBatchCost) || 0) + repairAddon);
+                const repairAddon = Math.round(await resolveExchangeRepairAddon(purchaseCollection, storeProduct));
+                soldExtraCost = Math.round(soldExtraCost + repairAddon);
+                soldBatchCost = Math.round((Number(soldBatchCost) || 0) + repairAddon);
             }
         }
 
@@ -3430,7 +3534,7 @@ const fullUpdateExchange = async (req, res) => {
         let saleInvoiceNo = linkedSale?.invoiceNo || null;
 
         if (nextHasTarget && !isBuybackOnly && normalizedTargetProduct) {
-            const resolvedUnitCost = Math.round((Number(soldBatchCost) || 0) * 100) / 100;
+            const resolvedUnitCost = Math.round(Number(soldBatchCost) || 0);
             const saleItemPayload = {
                 productId: ObjectId.isValid(nextProdIdStr) ? new ObjectId(nextProdIdStr) : nextProdIdStr,
                 variantId: nextVarId,
@@ -3442,6 +3546,10 @@ const fullUpdateExchange = async (req, res) => {
                 barcode: normalizedTargetProduct.barcode,
                 priceType: "mrp",
                 unitPrice: storeBasePrice,
+                baseCostPrice: Math.round(soldBaseCost),
+                totalBaseCost: Math.round(soldBaseCost),
+                extraUnitCost: Math.round(soldExtraCost),
+                totalExtraCost: Math.round(soldExtraCost),
                 costPrice: resolvedUnitCost,
                 totalCost: resolvedUnitCost,
                 quantity: 1,
@@ -3500,7 +3608,7 @@ const fullUpdateExchange = async (req, res) => {
                                 discountAmount,
                                 totalPayable: storePrice,
                                 totalCost: resolvedUnitCost,
-                                grossProfit: roundMoney(netSaleRev - resolvedUnitCost),
+                                grossProfit: Math.round(netSaleRev - resolvedUnitCost),
                                 exchangeCredit: exchangeValue,
                                 cashPaid: totalCustomerPaid,
                                 shopPayout: totalShopPayout,
@@ -3540,7 +3648,7 @@ const fullUpdateExchange = async (req, res) => {
                     deliveryFee: 0,
                     totalPayable: storePrice,
                     totalCost: resolvedUnitCost,
-                    grossProfit: Math.round((storePrice - resolvedUnitCost) * 100) / 100,
+                    grossProfit: Math.round(storePrice - resolvedUnitCost),
                     exchangeCredit: exchangeValue,
                     cashPaid: totalCustomerPaid,
                     shopPayout: totalShopPayout,

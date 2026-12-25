@@ -741,8 +741,11 @@ const getProductById = async (req, res) => {
                                                                     0
                                                                 ]
                                                             },
+                                                            recQty: { $toDouble: { $ifNull: ["$$b.receivedQuantity", 0] } },
                                                             remQty: { $toDouble: { $ifNull: ["$$b.remainingQuantity", 0] } },
-                                                            unitCost: { $toDouble: { $ifNull: ["$$b.purchasePrice", 0] } }
+                                                            unitCost: { $toDouble: { $ifNull: ["$$b.purchasePrice", 0] } },
+                                                            allocExtra: { $round: [{ $toDouble: { $ifNull: ["$$b.allocatedExtraCost", 0] } }, 0] },
+                                                            remExtra: { $round: [{ $toDouble: { $ifNull: ["$$b.remainingExtraCost", 0] } }, 0] }
                                                         },
                                                         in: {
                                                             batchId: { $ifNull: ["$$b.batchId", ""] },
@@ -753,9 +756,23 @@ const getProductById = async (req, res) => {
                                                             supplierEmail: { $ifNull: ["$$matchedSup.email", ""] },
                                                             supplierContactPerson: { $ifNull: ["$$matchedSup.contactPerson", ""] },
                                                             purchasePrice: "$$unitCost",
-                                                            receivedQuantity: { $toDouble: { $ifNull: ["$$b.receivedQuantity", 0] } },
+                                                            allocatedExtraCost: "$$allocExtra",
+                                                            remainingExtraCost: "$$remExtra",
+                                                            extraUnitCost: {
+                                                                $cond: [
+                                                                    { $gt: ["$$recQty", 0] },
+                                                                    { $round: [{ $divide: ["$$allocExtra", "$$recQty"] }, 0] },
+                                                                    0
+                                                                ]
+                                                            },
+                                                            receivedQuantity: "$$recQty",
                                                             remainingQuantity: "$$remQty",
-                                                            totalCostValue: { $multiply: ["$$remQty", "$$unitCost"] },
+                                                            totalCostValue: {
+                                                                $round: [
+                                                                    { $add: [{ $multiply: ["$$remQty", "$$unitCost"] }, "$$remExtra"] },
+                                                                    0
+                                                                ]
+                                                            },
                                                             purchaseDate: { $ifNull: ["$$b.purchaseDate", "$$b.createdAt"] },
                                                             createdAt: { $ifNull: ["$$b.createdAt", null] },
                                                             imeis: { $ifNull: ["$$b.imeis", []] }
@@ -795,11 +812,16 @@ const getProductById = async (req, res) => {
                                                 avgCostPrice: {
                                                     $cond: [
                                                         { $gt: ["$$varQty", 0] },
-                                                        { $round: [{ $divide: ["$$varCostValue", "$$varQty"] }, 2] },
+                                                        { $round: [{ $divide: ["$$varCostValue", "$$varQty"] }, 0] },
                                                         {
                                                             $cond: [
                                                                 { $gt: [{ $size: "$$enrichedBatches" }, 0] },
-                                                                { $arrayElemAt: ["$$enrichedBatches.purchasePrice", 0] },
+                                                                {
+                                                                    $add: [
+                                                                        { $ifNull: [{ $arrayElemAt: ["$$enrichedBatches.purchasePrice", 0] }, 0] },
+                                                                        { $ifNull: [{ $arrayElemAt: ["$$enrichedBatches.extraUnitCost", 0] }, 0] }
+                                                                    ]
+                                                                },
                                                                 0
                                                             ]
                                                         }
@@ -808,7 +830,7 @@ const getProductById = async (req, res) => {
                                                 marginAmount: {
                                                     $cond: [
                                                         { $gt: ["$$varQty", 0] },
-                                                        { $round: [{ $subtract: ["$$retPrice", { $divide: ["$$varCostValue", "$$varQty"] }] }, 2] },
+                                                        { $round: [{ $subtract: ["$$retPrice", { $divide: ["$$varCostValue", "$$varQty"] }] }, 0] },
                                                         0
                                                     ]
                                                 },
@@ -931,6 +953,9 @@ const getProductById = async (req, res) => {
                                                 supplierPhone: "$$batch.supplierPhone",
                                                 supplierEmail: "$$batch.supplierEmail",
                                                 purchasePrice: "$$batch.purchasePrice",
+                                                allocatedExtraCost: "$$batch.allocatedExtraCost",
+                                                remainingExtraCost: "$$batch.remainingExtraCost",
+                                                extraUnitCost: "$$batch.extraUnitCost",
                                                 receivedQuantity: "$$batch.receivedQuantity",
                                                 remainingQuantity: "$$batch.remainingQuantity",
                                                 totalCostValue: "$$batch.totalCostValue",

@@ -1,5 +1,6 @@
 const { ObjectId } = require('mongodb');
 const { getCollections } = require('../../config/db');
+const { getBatchFallbackUnitCost } = require('../../utils/batchCost');
 
 const getOverview = async (req, res) => {
     const { categoryCollection, productCollection, supplierCollection, salesCollection, purchaseCollection } = getCollections();
@@ -504,11 +505,13 @@ const getOverview = async (req, res) => {
             const effectiveQty = Math.max(0, origQty - returnedQty);
             if (effectiveQty === 0) return 0;
 
-            if (hasSavedUnitCost(item)) {
-                return Number(item.costPrice) * effectiveQty;
-            }
             if (hasSavedTotalCost(item)) {
-                return (Number(item.totalCost) / origQty) * effectiveQty;
+                return effectiveQty === origQty
+                    ? Math.round(Number(item.totalCost))
+                    : Math.round((Number(item.totalCost) * effectiveQty) / origQty);
+            }
+            if (hasSavedUnitCost(item)) {
+                return Math.round(Number(item.costPrice) * effectiveQty);
             }
 
             if (!item?.productId) return 0;
@@ -534,19 +537,21 @@ const getOverview = async (req, res) => {
                     (b) => Array.isArray(b.imeis) && b.imeis.some((bi) => itemImeis.includes(getImeiStr(bi)))
                 );
                 if (matchedBatch && Number(matchedBatch.purchasePrice) > 0) {
-                    unitCost = Number(matchedBatch.purchasePrice);
+                    unitCost = getBatchFallbackUnitCost(matchedBatch);
                 }
             }
             if (unitCost === 0) {
                 const firstPositiveBatch = batches.find((b) => (Number(b.purchasePrice) || 0) > 0);
-                unitCost = Number(firstPositiveBatch?.purchasePrice ?? matchedVariant?.purchasePrice ?? 0) || 0;
+                unitCost = firstPositiveBatch
+                    ? getBatchFallbackUnitCost(firstPositiveBatch)
+                    : Math.round(Number(matchedVariant?.purchasePrice ?? 0) || 0);
             }
 
             if (prod.isExchange && prod.exchangeNo) {
-                unitCost += fallbackExchangeRepairMap.get(prod.exchangeNo) || 0;
+                unitCost += Math.round(fallbackExchangeRepairMap.get(prod.exchangeNo) || 0);
             }
 
-            return unitCost * effectiveQty;
+            return Math.round(unitCost * effectiveQty);
         };
 
         let todayProfit = 0;
@@ -555,25 +560,27 @@ const getOverview = async (req, res) => {
         const trendProfitMap = new Map();
 
         for (const sale of profitSales) {
-            const netRevenue = Math.max(
-                0,
-                (Number(sale.totalPayable) || 0) -
-                    (Number(sale.deliveryFee) || 0) -
-                    (Number(sale.refundAmount) || 0)
+            const netRevenue = Math.round(
+                Math.max(
+                    0,
+                    (Number(sale.totalPayable) || 0) -
+                        (Number(sale.deliveryFee) || 0) -
+                        (Number(sale.refundAmount) || 0)
+                )
             );
             const items = Array.isArray(sale.items) ? sale.items : [];
-            const saleCost = items.reduce((sum, it) => sum + resolveItemCost(it), 0);
-            const saleProfit = round2(netRevenue - saleCost);
+            const saleCost = Math.round(items.reduce((sum, it) => sum + resolveItemCost(it), 0));
+            const saleProfit = Math.round(netRevenue - saleCost);
 
             if (sale.dateStr === todayStr) {
-                todayProfit = round2(todayProfit + saleProfit);
-                todayCost = round2(todayCost + saleCost);
+                todayProfit = Math.round(todayProfit + saleProfit);
+                todayCost = Math.round(todayCost + saleCost);
             }
             if (sale.dateStr === yesterdayStr) {
-                yesterdayProfit = round2(yesterdayProfit + saleProfit);
+                yesterdayProfit = Math.round(yesterdayProfit + saleProfit);
             }
             if (sale.dateStr >= startTrendStr && sale.dateStr <= todayStr) {
-                trendProfitMap.set(sale.dateStr, round2((trendProfitMap.get(sale.dateStr) || 0) + saleProfit));
+                trendProfitMap.set(sale.dateStr, Math.round((trendProfitMap.get(sale.dateStr) || 0) + saleProfit));
             }
         }
 
@@ -600,7 +607,7 @@ const getOverview = async (req, res) => {
             const units = match ? match.units : 0;
 
             trendTotalRevenue += sales;
-            trendTotalProfit = round2(trendTotalProfit + profit);
+            trendTotalProfit = Math.round(trendTotalProfit + profit);
             trendTotalOrders += orders;
             if (sales >= peakDay.sales) {
                 peakDay = { date: dStr, label, sales };

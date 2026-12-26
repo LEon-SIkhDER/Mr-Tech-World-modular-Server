@@ -5,6 +5,15 @@ const { deductBatchCost, getBatchFallbackUnitCost } = require('../../utils/batch
 
 const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
 
+function generatePaymentId() {
+    const chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    let code = '';
+    for (let i = 0; i < 5; i++) {
+        code += chars[crypto.randomInt(0, chars.length)];
+    }
+    return `PAY-${code}`;
+}
+
 async function enrichSalesWithProfit(salesList, productCollection, purchaseCollection) {
     const list = Array.isArray(salesList) ? salesList : [];
     const profitMap = new Map();
@@ -220,7 +229,17 @@ const getSalesReport = async (req, res) => {
         // 3. Payment Status filter
         if (paymentStatus && paymentStatus !== 'all') {
             hasActiveFilters = true;
-            andConditions.push({ paymentStatus: paymentStatus.toLowerCase() });
+            const normalizedPaymentStatus = String(paymentStatus).trim().toLowerCase();
+            if (normalizedPaymentStatus === 'due') {
+                andConditions.push({
+                    $or: [
+                        { paymentStatus: { $in: ['due', 'partial'] } },
+                        { dueAmount: { $gt: 0 } }
+                    ]
+                });
+            } else {
+                andConditions.push({ paymentStatus: normalizedPaymentStatus });
+            }
         }
 
         // 4. Payment Method filter
@@ -1131,9 +1150,140 @@ const createSale = async (req, res) => {
     }
 };
 
+const collectSaleDue = async (req, res) => {
+    const { salesCollection } = getCollections();
+
+    try {
+        const id = String(req.params.id || '').trim();
+        if (!id) {
+            return res.status(400).send({ success: false, message: "Sale ID is required" });
+        }
+
+        const rawAmount = req.body?.amount;
+        const parsedAmount = Number(rawAmount);
+        if (rawAmount === undefined || rawAmount === null || rawAmount === '' || !Number.isFinite(parsedAmount)) {
+            return res.status(400).send({ success: false, message: "A valid payment amount is required" });
+        }
+
+        const amount = round2(parsedAmount);
+        if (amount <= 0) {
+            return res.status(400).send({ success: false, message: "Payment amount must be greater than 0" });
+        }
+
+        const ALLOWED_METHODS = ["Cash", "bKash", "Nagad", "Card", "Rocket", "Bank Transfer", "Others"];
+        const requestedMethod = String(req.body?.paymentMethod || 'Cash').trim();
+        const matchedMethod = ALLOWED_METHODS.find((m) => m.toLowerCase() === requestedMethod.toLowerCase());
+        const paymentMethod = matchedMethod || requestedMethod || "Cash";
+
+        const note = String(req.body?.note || '').trim() || "Due payment collected";
+
+        const query = ObjectId.isValid(id)
+            ? { $or: [{ _id: new ObjectId(id) }, { invoiceNo: id }] }
+            : { invoiceNo: id };
+
+        const sale = await salesCollection.findOne(query, {
+            projection: {
+                _id: 1,
+                invoiceNo: 1,
+                totalPayable: 1,
+                paidAmount: 1,
+                dueAmount: 1,
+                paymentStatus: 1,
+                orderStatus: 1,
+                isExchange: 1,
+                cashPaid: 1,
+                paymentMethod: 1,
+                payments: 1
+            }
+        });
+
+        if (!sale) {
+            return res.status(404).send({ success: false, message: "Sale record not found" });
+        }
+
+        if (String(sale.orderStatus || '').toLowerCase() === 'cancelled') {
+            return res.status(400).send({ success: false, message: "Cannot collect due payment on a cancelled sale" });
+        }
+
+        const currentDue = round2(Math.max(0, Number(sale.dueAmount) || 0));
+        if (currentDue <= 0) {
+            return res.status(400).send({ success: false, message: "This sale has no remaining due balance" });
+        }
+
+        if (amount > currentDue) {
+            return res.status(400).send({
+                success: false,
+                message: `Payment amount cannot exceed remaining due balance (${currentDue})`
+            });
+        }
+
+        const newPaidAmount = round2((Number(sale.paidAmount) || 0) + amount);
+        const newDueAmount = round2(Math.max(0, currentDue - amount));
+        const newPaymentStatus = newDueAmount === 0 ? "paid" : (newPaidAmount > 0 ? "partial" : "due");
+
+        const paymentEntry = {
+            paymentId: generatePaymentId(),
+            type: "due_collection",
+            method: paymentMethod,
+            amount,
+            date: new Date(),
+            note,
+            remainingDue: newDueAmount
+        };
+
+        const setPayload = {
+            paidAmount: newPaidAmount,
+            dueAmount: newDueAmount,
+            paymentStatus: newPaymentStatus,
+            updatedAt: new Date()
+        };
+
+        if (sale.isExchange) {
+            setPayload.cashPaid = round2((Number(sale.cashPaid) || 0) + amount);
+            if (!sale.paymentMethod || sale.paymentMethod === "Exchange") {
+                setPayload.paymentMethod = `Split (Exchange + ${paymentMethod})`;
+            }
+        }
+
+        const updateOp = Array.isArray(sale.payments)
+            ? { $set: setPayload, $push: { payments: paymentEntry } }
+            : { $set: { ...setPayload, payments: [paymentEntry] } };
+
+        const updatedResult = await salesCollection.findOneAndUpdate(
+            {
+                _id: sale._id,
+                dueAmount: { $gte: amount - 0.005 }
+            },
+            updateOp,
+            { returnDocument: 'after' }
+        );
+
+        const updatedSale = updatedResult && (updatedResult._id ? updatedResult : updatedResult.value);
+        if (!updatedSale) {
+            return res.status(409).send({
+                success: false,
+                message: "Due balance changed concurrently. Please refresh and try again."
+            });
+        }
+
+        res.send({
+            success: true,
+            message: newDueAmount === 0
+                ? "Due payment collected in full"
+                : `Collected ${amount} successfully`,
+            sale: updatedSale,
+            payment: paymentEntry
+        });
+    } catch (err) {
+        console.error("Error collecting sale due payment:", err);
+        res.status(500).send({ success: false, message: "Failed to collect due payment" });
+    }
+};
+
 module.exports = {
     getSalesReport,
     getSaleById,
     getAllSales,
-    createSale
+    createSale,
+    collectSaleDue
 };

@@ -2,6 +2,8 @@ const { ObjectId } = require('mongodb');
 const { getCollections } = require('../../config/db');
 const { getBatchFallbackUnitCost } = require('../../utils/batchCost');
 
+const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
+
 const getOverview = async (req, res) => {
     const { categoryCollection, productCollection, supplierCollection, salesCollection, purchaseCollection } = getCollections();
 
@@ -63,8 +65,7 @@ const getOverview = async (req, res) => {
                                     totalDue: { $sum: { $ifNull: ['$dueAmount', 0] } },
                                     soldUnits: { $sum: { $ifNull: ['$totalCartItems', 1] } },
                                     ordersCount: { $sum: 1 },
-                                    itemsList: { $push: '$items' },
-                                    duePaymentsList: { $push: '$duePayments' }
+                                    itemsList: { $push: '$items' }
                                 }
                             }
                         ],
@@ -78,8 +79,63 @@ const getOverview = async (req, res) => {
                                     totalDue: { $sum: { $ifNull: ['$dueAmount', 0] } },
                                     soldUnits: { $sum: { $ifNull: ['$totalCartItems', 1] } },
                                     ordersCount: { $sum: 1 },
-                                    itemsList: { $push: '$items' },
-                                    duePaymentsList: { $push: '$duePayments' }
+                                    itemsList: { $push: '$items' }
+                                }
+                            }
+                        ],
+                        dueRecovery: [
+                            {
+                                $match: {
+                                    orderStatus: { $ne: 'cancelled' },
+                                    'payments.0': { $exists: true }
+                                }
+                            },
+                            { $unwind: '$payments' },
+                            {
+                                $addFields: {
+                                    paymentDateObj: {
+                                        $convert: {
+                                            input: '$payments.date',
+                                            to: 'date',
+                                            onError: null,
+                                            onNull: null
+                                        }
+                                    }
+                                }
+                            },
+                            {
+                                $match: {
+                                    paymentDateObj: { $ne: null },
+                                    'payments.method': { $ne: 'Exchange' }
+                                }
+                            },
+                            {
+                                $addFields: {
+                                    paymentDateStr: {
+                                        $dateToString: {
+                                            format: '%Y-%m-%d',
+                                            date: '$paymentDateObj',
+                                            timezone: timeZone
+                                        }
+                                    }
+                                }
+                            },
+                            {
+                                $match: {
+                                    paymentDateStr: { $in: [todayStr, yesterdayStr] },
+                                    $expr: {
+                                        $or: [
+                                            { $eq: ['$payments.type', 'due_collection'] },
+                                            { $ne: [{ $ifNull: ['$payments.remainingDue', null] }, null] },
+                                            { $gt: ['$paymentDateStr', '$dateStr'] }
+                                        ]
+                                    }
+                                }
+                            },
+                            {
+                                $group: {
+                                    _id: '$paymentDateStr',
+                                    totalAmount: { $sum: { $ifNull: ['$payments.amount', 0] } }
                                 }
                             }
                         ],
@@ -405,20 +461,12 @@ const getOverview = async (req, res) => {
             todayProducts.map(p => (p.productId ? p.productId.toString() : p.name))
         ).size;
 
-        // Due collection calculation
-        let todayDueCollection = 0;
-        if (Array.isArray(todayData.duePaymentsList)) {
-            todayData.duePaymentsList.flat().forEach(dp => {
-                if (dp && dp.amount) todayDueCollection += Number(dp.amount) || 0;
-            });
-        }
-
-        let yesterdayDueCollection = 0;
-        if (Array.isArray(yesterdayData.duePaymentsList)) {
-            yesterdayData.duePaymentsList.flat().forEach(dp => {
-                if (dp && dp.amount) yesterdayDueCollection += Number(dp.amount) || 0;
-            });
-        }
+        // Due recovery calculation (from due-collection entries in sale.payments matched by payment date)
+        const dueRecoveryMap = new Map(
+            (sFacet.dueRecovery || []).map((row) => [row._id, round2(row.totalAmount)])
+        );
+        const todayDueCollection = dueRecoveryMap.get(todayStr) || 0;
+        const yesterdayDueCollection = dueRecoveryMap.get(yesterdayStr) || 0;
 
         const yesterdaySales = yesterdayData.totalSales;
         const yesterdayCollection = yesterdayData.totalCollection;
@@ -445,7 +493,6 @@ const getOverview = async (req, res) => {
 
         // 3b. Calculate Realized Profit (uses saved item costPrice with batch purchasePrice fallback for historical sales)
         const profitSales = sFacet.profitSales || [];
-        const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
         const hasSavedUnitCost = (it) =>
             it && it.costPrice !== undefined && it.costPrice !== null && Number.isFinite(Number(it.costPrice));
         const hasSavedTotalCost = (it) =>

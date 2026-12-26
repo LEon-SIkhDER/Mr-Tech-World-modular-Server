@@ -2486,6 +2486,7 @@ const updateExchange = async (req, res) => {
                 const newSalePayStatus = newSaleDue <= 0 ? "paid" : "partial";
                 const newPaymentEntry = {
                     paymentId: generateExchangePaymentId(),
+                    type: "due_collection",
                     method: settlePaymentMethod,
                     amount: payAmt,
                     date: now,

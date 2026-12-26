@@ -104,6 +104,7 @@ const getUsers = async (req, res) => {
                     email: { $ifNull: ["$email", ""] },
                     image: { $ifNull: ["$image", null] },
                     role: { $ifNull: ["$role", "staff"] },
+                    isBlock: { $ifNull: ["$isBlock", false] },
                     emailVerified: { $ifNull: ["$emailVerified", false] },
                     providers: {
                         $setUnion: [
@@ -396,10 +397,164 @@ const deleteToken = async (req, res) => {
     }
 };
 
+/** Validate an admin requester and resolve the target user while blocking self-targeting. */
+async function authorizeAdminTargetAction(userCollection, { id, requesterEmail, actionLabel, selfErrorMessage }) {
+    if (!id) {
+        return { error: { status: 400, message: "User ID is required" } };
+    }
+    if (!requesterEmail) {
+        return { error: { status: 401, message: "Unauthorized: requester email is required" } };
+    }
+
+    const escapedRequester = requesterEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const requester = await userCollection.findOne(
+        { email: new RegExp(`^${escapedRequester}$`, 'i') },
+        { projection: { _id: 1, email: 1, role: 1, isBlock: 1 } }
+    );
+    if (!requester || String(requester.role || '').trim().toLowerCase() !== 'admin' || requester.isBlock === true) {
+        return { error: { status: 403, message: `Forbidden: only active admins can ${actionLabel}` } };
+    }
+
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
+    const targetUser = await userCollection.findOne(filter, {
+        projection: { _id: 1, email: 1, role: 1 },
+    });
+    if (!targetUser) {
+        return { error: { status: 404, message: "User not found" } };
+    }
+
+    const isSameUser =
+        String(targetUser._id) === String(requester._id) ||
+        String(targetUser.email || '').trim().toLowerCase() === requesterEmail;
+    if (isSameUser) {
+        return { error: { status: 400, message: selfErrorMessage } };
+    }
+
+    return { filter, targetUser };
+}
+
+const updateUserRole = async (req, res) => {
+    const { userCollection } = getCollections();
+
+    try {
+        const id = String(req.params.id || '').trim();
+        const role = String(req.body?.role || '').trim().toLowerCase();
+        const requesterEmail = String(req.body?.requesterEmail || req.query?.email || '').trim().toLowerCase();
+
+        if (role !== 'admin' && role !== 'staff') {
+            return res.status(400).send({ message: 'Invalid role. Allowed roles are "admin" and "staff".' });
+        }
+
+        const check = await authorizeAdminTargetAction(userCollection, {
+            id,
+            requesterEmail,
+            actionLabel: 'update user roles',
+            selfErrorMessage: 'You cannot demote or change your own role',
+        });
+        if (check.error) {
+            return res.status(check.error.status).send({ message: check.error.message });
+        }
+
+        const { filter, targetUser } = check;
+        const currentRole = String(targetUser.role || 'staff').trim().toLowerCase();
+        if (currentRole === 'admin' && role === 'staff') {
+            const adminCount = await userCollection.countDocuments({ role: /^admin$/i });
+            if (adminCount <= 1) {
+                return res.status(400).send({ message: "Cannot demote the last remaining admin" });
+            }
+        }
+
+        const updatedResult = await userCollection.findOneAndUpdate(
+            filter,
+            { $set: { role, updatedAt: new Date() } },
+            {
+                returnDocument: 'after',
+                projection: { _id: 1, name: 1, email: 1, role: 1, isBlock: 1, updatedAt: 1 },
+            }
+        );
+
+        const updatedUser = updatedResult && (updatedResult._id ? updatedResult : updatedResult.value);
+
+        res.send({
+            acknowledged: true,
+            modifiedCount: updatedUser ? 1 : 0,
+            message: "User role updated successfully",
+            user: updatedUser,
+        });
+    } catch (err) {
+        console.error("Error updating user role:", err);
+        res.status(500).send({ message: "Failed to update user role" });
+    }
+};
+
+const updateUserBlockStatus = async (req, res) => {
+    const { userCollection, sessionCollection } = getCollections();
+
+    try {
+        const id = String(req.params.id || '').trim();
+        const isBlock = req.body?.isBlock;
+        const requesterEmail = String(req.body?.requesterEmail || req.query?.email || '').trim().toLowerCase();
+
+        if (typeof isBlock !== 'boolean') {
+            return res.status(400).send({ message: "Invalid isBlock status. Expected true or false." });
+        }
+
+        const check = await authorizeAdminTargetAction(userCollection, {
+            id,
+            requesterEmail,
+            actionLabel: 'update block status',
+            selfErrorMessage: 'You cannot block your own account',
+        });
+        if (check.error) {
+            return res.status(check.error.status).send({ message: check.error.message });
+        }
+
+        const { filter, targetUser } = check;
+        if (isBlock === true && String(targetUser.role || '').trim().toLowerCase() === 'admin') {
+            const activeAdminCount = await userCollection.countDocuments({
+                role: /^admin$/i,
+                isBlock: { $ne: true },
+            });
+            if (activeAdminCount <= 1) {
+                return res.status(400).send({ message: "Cannot block the last active admin" });
+            }
+        }
+
+        const updatedResult = await userCollection.findOneAndUpdate(
+            filter,
+            { $set: { isBlock, updatedAt: new Date() } },
+            {
+                returnDocument: 'after',
+                projection: { _id: 1, name: 1, email: 1, role: 1, isBlock: 1, updatedAt: 1 },
+            }
+        );
+
+        if (isBlock === true) {
+            await sessionCollection.deleteMany({
+                $or: [{ userId: targetUser._id }, { userId: String(targetUser._id) }],
+            });
+        }
+
+        const updatedUser = updatedResult && (updatedResult._id ? updatedResult : updatedResult.value);
+
+        res.send({
+            acknowledged: true,
+            modifiedCount: updatedUser ? 1 : 0,
+            message: isBlock ? "User blocked successfully" : "User unblocked successfully",
+            user: updatedUser,
+        });
+    } catch (err) {
+        console.error("Error updating user block status:", err);
+        res.status(500).send({ message: "Failed to update user block status" });
+    }
+};
+
 module.exports = {
     getUsers,
     generateToken,
     compareToken,
     getTokens,
-    deleteToken
+    deleteToken,
+    updateUserRole,
+    updateUserBlockStatus
 };

@@ -182,9 +182,63 @@ const getProducts = async (req, res) => {
                 }
             },
             {
+                $lookup: {
+                    from: "returns",
+                    let: { prodIdStr: { $toString: "$_id" }, prodObjId: "$_id" },
+                    pipeline: [
+                        {
+                            $match: {
+                                status: { $in: ["pending_supplier_return", "damaged_loss"] },
+                                $expr: {
+                                    $or: [
+                                        { $eq: ["$productIdStr", "$$prodIdStr"] },
+                                        { $eq: ["$productId", "$$prodObjId"] }
+                                    ]
+                                }
+                            }
+                        },
+                        { $sort: { createdAt: -1 } }
+                    ],
+                    as: "activeDamagedReturns"
+                }
+            },
+            {
                 $addFields: {
                     categoryName: {
                         $ifNull: [{ $arrayElemAt: ["$categoryDoc.name", 0] }, "Uncategorized"]
+                    },
+                    pendingSupplierReturnQty: {
+                        $reduce: {
+                            input: "$activeDamagedReturns",
+                            initialValue: 0,
+                            in: {
+                                $cond: [
+                                    { $eq: ["$$this.status", "pending_supplier_return"] },
+                                    { $add: ["$$value", { $ifNull: ["$$this.pendingQuantity", "$$this.quantity"] }] },
+                                    "$$value"
+                                ]
+                            }
+                        }
+                    },
+                    damagedLossQty: {
+                        $reduce: {
+                            input: "$activeDamagedReturns",
+                            initialValue: 0,
+                            in: {
+                                $cond: [
+                                    { $eq: ["$$this.status", "damaged_loss"] },
+                                    { $add: ["$$value", { $ifNull: ["$$this.quantity", 0] }] },
+                                    "$$value"
+                                ]
+                            }
+                        }
+                    },
+                    pendingSupplierReturns: {
+                        $filter: {
+                            input: "$activeDamagedReturns",
+                            as: "dr",
+                            cond: { $eq: ["$$dr.status", "pending_supplier_return"] }
+                        }
                     },
                     variantsCount: { $size: "$variants" },
                     validRetailPrices: {
@@ -233,6 +287,7 @@ const getProducts = async (req, res) => {
                             input: "$variants",
                             as: "v",
                             in: {
+                                variantId: { $ifNull: ["$$v.variantId", ""] },
                                 title: "$$v.title",
                                 barcode: { $ifNull: ["$$v.barcode", ""] },
                                 quantity: { $ifNull: ["$$v.quantity", 0] },
@@ -294,6 +349,7 @@ const getProducts = async (req, res) => {
             {
                 $project: {
                     categoryDoc: 0,
+                    activeDamagedReturns: 0,
                     validRetailPrices: 0,
                     validMrps: 0
                 }
@@ -409,29 +465,57 @@ const getPosProducts = async (req, res) => {
         const skipNum = Number(skip) || 0;
         const limitNum = Number(limit) || 12;
 
-        const [totalProductCounts, products] = await Promise.all([
-            productCollection.countDocuments(query),
-            productCollection.aggregate([
-                { $match: query },
-                { $skip: skipNum },
-                { $limit: limitNum },
-                {
-                    $set: {
-                        image: {
-                            $getField: {
-                                field: "url",
-                                input: { $arrayElemAt: ["$images", 0] }
-                            }
-                        }
-                    }
-                },
-                {
-                    $project: {
-                        images: 0
+        // Only expose products with healthy sellable stock > 0 in POS so damaged/0-stock items are hidden
+        const posPipeline = [
+            { $match: query },
+            {
+                $addFields: {
+                    sellableStock: {
+                        $cond: [
+                            { $isArray: "$variants" },
+                            {
+                                $reduce: {
+                                    input: "$variants",
+                                    initialValue: 0,
+                                    in: { $add: ["$$value", { $toDouble: { $ifNull: ["$$this.quantity", 0] } }] }
+                                }
+                            },
+                            { $toDouble: { $ifNull: ["$quantity", 0] } }
+                        ]
                     }
                 }
-            ]).toArray()
-        ]);
+            },
+            { $match: { sellableStock: { $gt: 0 } } },
+            {
+                $facet: {
+                    metadata: [{ $count: "total" }],
+                    products: [
+                        { $skip: skipNum },
+                        { $limit: limitNum },
+                        {
+                            $set: {
+                                image: {
+                                    $getField: {
+                                        field: "url",
+                                        input: { $arrayElemAt: ["$images", 0] }
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            $project: {
+                                images: 0,
+                                sellableStock: 0
+                            }
+                        }
+                    ]
+                }
+            }
+        ];
+
+        const [posFacet] = await productCollection.aggregate(posPipeline).toArray();
+        const totalProductCounts = posFacet?.metadata?.[0]?.total || 0;
+        const products = posFacet?.products || [];
 
         res.send({
             products,
@@ -462,7 +546,7 @@ const getProductNamesAndIds = async (req, res) => {
 };
 
 const scanProductBarcode = async (req, res) => {
-    const { productCollection } = getCollections();
+    const { productCollection, returnCollection } = getCollections();
 
     try {
         const { barcode } = req.params;
@@ -514,6 +598,22 @@ const scanProductBarcode = async (req, res) => {
 
         const product = await productCollection.findOne(query, projection);
         if (!product) {
+            // Check if the scanned code is a damaged / pending-supplier-return IMEI
+            const damagedHit = await returnCollection.findOne({
+                status: { $in: ["pending_supplier_return", "damaged_loss"] },
+                $or: [
+                    { "imeis.imei1": idRegex },
+                    { "imeis.imei2": idRegex }
+                ]
+            });
+            if (damagedHit) {
+                const statusLabel = damagedHit.status === "pending_supplier_return"
+                    ? "Damaged (Pending Supplier Return)"
+                    : "Damaged (Non-Returnable)";
+                return res.status(400).send({
+                    message: `"${damagedHit.productName}" (${cleanBarcode}) is marked as ${statusLabel} and cannot be sold.`
+                });
+            }
             return res.status(404).send({ message: "Product not found" });
         }
 
@@ -597,7 +697,7 @@ const scanProductBarcode = async (req, res) => {
 };
 
 const getProductById = async (req, res) => {
-    const { productCollection } = getCollections();
+    const { productCollection, returnCollection } = getCollections();
 
     try {
         const { id } = req.params;
@@ -1128,10 +1228,130 @@ const getProductById = async (req, res) => {
             }
         ];
 
-        const [result] = await productCollection.aggregate(pipeline).toArray();
+        const [[result], productReturns] = await Promise.all([
+            productCollection.aggregate(pipeline).toArray(),
+            returnCollection
+                .find({
+                    $or: [{ productId: objectId }, { productIdStr: id }]
+                })
+                .sort({ createdAt: -1 })
+                .toArray()
+        ]);
         if (!result) {
             return res.status(404).send({ message: "Product not found" });
         }
+
+        // Compute return & damage summary + IMEI/Barcode-level tracking statuses
+        let pendingSupplierReturnQty = 0;
+        let damagedLossQty = 0;
+        let settledSupplierQty = 0;
+        let restockedQty = 0;
+        const pendingSupplierReturns = [];
+        const damagedAndReturnedImeis = [];
+        const barcodeReturnItems = [];
+
+        for (const ret of productReturns) {
+            const qty = Math.max(1, Number(ret.quantity) || 1);
+            const pQty = Math.max(1, Number(ret.pendingQuantity ?? ret.quantity) || 1);
+            if (ret.status === "pending_supplier_return") {
+                pendingSupplierReturnQty += pQty;
+                pendingSupplierReturns.push(ret);
+            } else if (ret.status === "damaged_loss") {
+                damagedLossQty += qty;
+            } else if (ret.status === "settled_with_supplier") {
+                settledSupplierQty += qty;
+            } else if (ret.status === "restocked") {
+                restockedQty += qty;
+            }
+
+            if (ret.status !== "restocked") {
+                const retImeis = Array.isArray(ret.imeis) ? ret.imeis : [];
+                if (retImeis.length > 0) {
+                    for (const im of retImeis) {
+                        const im1 = typeof im === "object" ? (im.imei1 || im.imei || "") : String(im || "");
+                        const im2 = typeof im === "object" ? (im.imei2 || "") : "";
+                        if (!im1) continue;
+                        damagedAndReturnedImeis.push({
+                            imei1: im1,
+                            imei2: im2,
+                            variantTitle: ret.variantTitle || "Standard",
+                            variantBarcode: ret.barcode || "",
+                            status: ret.status,
+                            supplierName: ret.supplierName || "",
+                            supplierIdStr: ret.supplierIdStr || "",
+                            returnNo: ret.returnNo,
+                            returnRecordId: ret._id.toString(),
+                            invoiceNo: ret.invoiceNo || "",
+                            reason: ret.reason || "",
+                            unitPurchasePrice: ret.unitPurchasePrice || ret.unitCostPrice || 0,
+                            supplierResolution: ret.supplierResolution || null,
+                            returnRecord: ret
+                        });
+                    }
+                } else {
+                    barcodeReturnItems.push({
+                        returnRecordId: ret._id.toString(),
+                        returnNo: ret.returnNo,
+                        variantId: ret.variantId || "",
+                        variantTitle: ret.variantTitle || "Standard",
+                        barcode: ret.barcode || "",
+                        quantity: ret.status === "pending_supplier_return" ? pQty : qty,
+                        status: ret.status,
+                        supplierName: ret.supplierName || "",
+                        supplierIdStr: ret.supplierIdStr || "",
+                        invoiceNo: ret.invoiceNo || "",
+                        reason: ret.reason || "",
+                        unitPurchasePrice: ret.unitPurchasePrice || ret.unitCostPrice || 0,
+                        returnDate: ret.returnDate,
+                        supplierResolution: ret.supplierResolution || null,
+                        returnRecord: ret
+                    });
+                }
+            }
+        }
+
+        // Enrich each variant with its own pendingSupplierReturnQty and damagedLossQty
+        if (Array.isArray(result.variants)) {
+            result.variants = result.variants.map((v) => {
+                let vPending = 0;
+                let vDamagedLoss = 0;
+                const vPendingRecords = [];
+                for (const ret of productReturns) {
+                    if (ret.status !== "pending_supplier_return" && ret.status !== "damaged_loss") continue;
+                    const matchVar =
+                        (ret.variantId && v.variantId && String(ret.variantId) === String(v.variantId)) ||
+                        (ret.barcode && v.barcode && String(ret.barcode).toLowerCase() === String(v.barcode).toLowerCase()) ||
+                        String(ret.variantTitle || "").toLowerCase() === String(v.title || "").toLowerCase() ||
+                        result.variants.length === 1;
+                    if (!matchVar) continue;
+                    if (ret.status === "pending_supplier_return") {
+                        vPending += Math.max(1, Number(ret.pendingQuantity ?? ret.quantity) || 1);
+                        vPendingRecords.push(ret);
+                    } else if (ret.status === "damaged_loss") {
+                        vDamagedLoss += Math.max(1, Number(ret.quantity) || 1);
+                    }
+                }
+                return {
+                    ...v,
+                    pendingSupplierReturnQty: vPending,
+                    damagedLossQty: vDamagedLoss,
+                    pendingSupplierReturns: vPendingRecords
+                };
+            });
+        }
+
+        result.pendingSupplierReturnQty = pendingSupplierReturnQty;
+        result.damagedLossQty = damagedLossQty;
+        result.settledSupplierQty = settledSupplierQty;
+        result.pendingSupplierReturns = pendingSupplierReturns;
+        result.returnRecords = productReturns;
+        result.damagedAndReturnedImeis = damagedAndReturnedImeis;
+        result.barcodeReturnItems = barcodeReturnItems;
+        result.allImeisWithReturns = [
+            ...(Array.isArray(result.allImeis) ? result.allImeis : []),
+            ...damagedAndReturnedImeis
+        ];
+
         res.send(result);
     } catch (err) {
         console.error("Error fetching aggregated product details by ID:", err);
@@ -1161,6 +1381,22 @@ const getProductCombinations = async (req, res) => {
         };
         const product = await productCollection.findOne(query, projection);
         if (!product) {
+            // Check if the scanned code is a damaged / pending-supplier-return IMEI
+            const damagedHit = await returnCollection.findOne({
+                status: { $in: ["pending_supplier_return", "damaged_loss"] },
+                $or: [
+                    { "imeis.imei1": idRegex },
+                    { "imeis.imei2": idRegex }
+                ]
+            });
+            if (damagedHit) {
+                const statusLabel = damagedHit.status === "pending_supplier_return"
+                    ? "Damaged (Pending Supplier Return)"
+                    : "Damaged (Non-Returnable)";
+                return res.status(400).send({
+                    message: `"${damagedHit.productName}" (${cleanBarcode}) is marked as ${statusLabel} and cannot be sold.`
+                });
+            }
             return res.status(404).send({ message: "Product not found" });
         }
         res.send({

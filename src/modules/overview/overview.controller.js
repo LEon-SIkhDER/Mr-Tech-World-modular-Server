@@ -5,7 +5,14 @@ const { getBatchFallbackUnitCost } = require('../../utils/batchCost');
 const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
 
 const getOverview = async (req, res) => {
-    const { categoryCollection, productCollection, supplierCollection, salesCollection, purchaseCollection } = getCollections();
+    const {
+        categoryCollection,
+        productCollection,
+        supplierCollection,
+        salesCollection,
+        purchaseCollection,
+        returnCollection
+    } = getCollections();
 
     try {
         const { date, days, timeZone: requestedTimeZone } = req.query;
@@ -39,7 +46,7 @@ const getOverview = async (req, res) => {
         const profitWindowStart = startTrendStr < yesterdayStr ? startTrendStr : yesterdayStr;
 
         // 2. High-Performance Parallel MongoDB Aggregations
-        const [salesAggResult, productAggResult, categoryCount, supplierCount] = await Promise.all([
+        const [salesAggResult, productAggResult, categoryCount, supplierCount, returnAggResult] = await Promise.all([
             salesCollection.aggregate([
                 {
                     $addFields: {
@@ -298,7 +305,8 @@ const getOverview = async (req, res) => {
                                     refundAmount: { $ifNull: ['$refundAmount', 0] },
                                     totalCost: 1,
                                     grossProfit: 1,
-                                    items: { $ifNull: ['$items', []] }
+                                    items: { $ifNull: ['$items', []] },
+                                    returns: { $ifNull: ['$returns', []] }
                                 }
                             }
                         ]
@@ -441,11 +449,121 @@ const getOverview = async (req, res) => {
                 }
             ]).toArray(),
             categoryCollection.countDocuments(),
-            supplierCollection.countDocuments()
+            supplierCollection.countDocuments(),
+            returnCollection.aggregate([
+                {
+                    $facet: {
+                        today: [
+                            { $match: { returnDateStr: todayStr } },
+                            {
+                                $group: {
+                                    _id: null,
+                                    cashRefunded: { $sum: { $ifNull: ['$cashRefunded', 0] } },
+                                    returnCredit: { $sum: { $ifNull: ['$refundCreditAmount', 0] } },
+                                    returnedUnits: { $sum: { $ifNull: ['$quantity', 0] } },
+                                    returnProfitDelta: { $sum: { $ifNull: ['$returnProfitDelta', 0] } }
+                                }
+                            }
+                        ],
+                        yesterday: [
+                            { $match: { returnDateStr: yesterdayStr } },
+                            {
+                                $group: {
+                                    _id: null,
+                                    cashRefunded: { $sum: { $ifNull: ['$cashRefunded', 0] } },
+                                    returnCredit: { $sum: { $ifNull: ['$refundCreditAmount', 0] } },
+                                    returnedUnits: { $sum: { $ifNull: ['$quantity', 0] } },
+                                    returnProfitDelta: { $sum: { $ifNull: ['$returnProfitDelta', 0] } }
+                                }
+                            }
+                        ],
+                        windowReturns: [
+                            { $match: { returnDateStr: { $gte: profitWindowStart, $lte: todayStr } } },
+                            {
+                                $group: {
+                                    _id: '$returnDateStr',
+                                    cashRefunded: { $sum: { $ifNull: ['$cashRefunded', 0] } },
+                                    returnProfitDelta: { $sum: { $ifNull: ['$returnProfitDelta', 0] } },
+                                    returnedUnits: { $sum: { $ifNull: ['$quantity', 0] } }
+                                }
+                            }
+                        ],
+                        windowResolutions: [
+                            {
+                                $match: {
+                                    'supplierResolution.resolvedDateStr': {
+                                        $gte: profitWindowStart,
+                                        $lte: todayStr
+                                    }
+                                }
+                            },
+                            {
+                                $group: {
+                                    _id: '$supplierResolution.resolvedDateStr',
+                                    resolutionProfitDelta: { $sum: { $ifNull: ['$resolutionProfitDelta', 0] } }
+                                }
+                            }
+                        ],
+                        lifetime: [
+                            {
+                                $group: {
+                                    _id: null,
+                                    lifetimeRefund: { $sum: { $ifNull: ['$cashRefunded', 0] } },
+                                    lifetimeReturnCredit: { $sum: { $ifNull: ['$refundCreditAmount', 0] } },
+                                    pendingSupplierUnits: {
+                                        $sum: {
+                                            $cond: [
+                                                { $eq: ['$status', 'pending_supplier_return'] },
+                                                { $ifNull: ['$pendingQuantity', '$quantity'] },
+                                                0
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        ],
+                        byProduct: [
+                            { $match: { customerAction: { $ne: 'replace' } } },
+                            {
+                                $group: {
+                                    _id: '$productIdStr',
+                                    returnedUnits: { $sum: { $ifNull: ['$quantity', 0] } },
+                                    refundedRevenue: { $sum: { $ifNull: ['$refundCreditAmount', 0] } }
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]).toArray()
         ]);
 
         const sFacet = salesAggResult[0] || {};
         const pFacet = productAggResult[0] || {};
+        const rFacet = returnAggResult?.[0] || {};
+
+        const todayReturnData = rFacet.today?.[0] || {
+            cashRefunded: 0,
+            returnCredit: 0,
+            returnedUnits: 0,
+            returnProfitDelta: 0
+        };
+        const yesterdayReturnData = rFacet.yesterday?.[0] || {
+            cashRefunded: 0,
+            returnCredit: 0,
+            returnedUnits: 0,
+            returnProfitDelta: 0
+        };
+        const todayRefund = round2(todayReturnData.cashRefunded || 0);
+        const todayReturnCredit = round2(todayReturnData.returnCredit || 0);
+        const todayReturnedUnits = Number(todayReturnData.returnedUnits) || 0;
+        const yesterdayRefund = round2(yesterdayReturnData.cashRefunded || 0);
+
+        const windowReturnsMap = new Map(
+            (rFacet.windowReturns || []).map((r) => [r._id, r])
+        );
+        const windowResolutionsMap = new Map(
+            (rFacet.windowResolutions || []).map((r) => [r._id, r])
+        );
 
         // 3. Process Tier 1: Today vs Yesterday
         const todayData = sFacet.today?.[0] || { totalSales: 0, totalCollection: 0, totalDue: 0, soldUnits: 0, itemsList: [] };
@@ -546,10 +664,10 @@ const getOverview = async (req, res) => {
         const getImeiStr = (im) =>
             typeof im === 'object' && im !== null ? String(im.imei1 || im.imei || '').trim().toLowerCase() : String(im || '').trim().toLowerCase();
 
-        const resolveItemCost = (item) => {
+        const resolveItemCost = (item, useFullSoldQty = false) => {
             const origQty = Math.max(1, Number(item?.quantity) || 1);
             const returnedQty = Math.max(0, Number(item?.returnedQuantity) || 0);
-            const effectiveQty = Math.max(0, origQty - returnedQty);
+            const effectiveQty = useFullSoldQty ? origQty : Math.max(0, origQty - returnedQty);
             if (effectiveQty === 0) return 0;
 
             if (hasSavedTotalCost(item)) {
@@ -607,16 +725,30 @@ const getOverview = async (req, res) => {
         const trendProfitMap = new Map();
 
         for (const sale of profitSales) {
-            const netRevenue = Math.round(
-                Math.max(
-                    0,
-                    (Number(sale.totalPayable) || 0) -
-                        (Number(sale.deliveryFee) || 0) -
-                        (Number(sale.refundAmount) || 0)
-                )
-            );
             const items = Array.isArray(sale.items) ? sale.items : [];
-            const saleCost = Math.round(items.reduce((sum, it) => sum + resolveItemCost(it), 0));
+            const saleReturns = Array.isArray(sale.returns) ? sale.returns : [];
+            const usesNewReturnEngine =
+                (Number(sale.refundAmount) || 0) === 0 ||
+                saleReturns.length === 0 ||
+                saleReturns.some((r) => r && r.newReturnEngine === true);
+
+            // When using the new return engine, Sale Day books Initial Sale Profit (frozen),
+            // while Return Day & Supplier Resolution Day book their exact profit deltas!
+            const netRevenue = usesNewReturnEngine
+                ? Math.round(
+                      Math.max(0, (Number(sale.totalPayable) || 0) - (Number(sale.deliveryFee) || 0))
+                  )
+                : Math.round(
+                      Math.max(
+                          0,
+                          (Number(sale.totalPayable) || 0) -
+                              (Number(sale.deliveryFee) || 0) -
+                              (Number(sale.refundAmount) || 0)
+                      )
+                  );
+            const saleCost = Math.round(
+                items.reduce((sum, it) => sum + resolveItemCost(it, usesNewReturnEngine), 0)
+            );
             const saleProfit = Math.round(netRevenue - saleCost);
 
             if (sale.dateStr === todayStr) {
@@ -631,12 +763,31 @@ const getOverview = async (req, res) => {
             }
         }
 
+        // Apply Return-Date & Supplier-Resolution-Date profit adjustments so historical closed days never shift
+        for (const [dStr, rRow] of windowReturnsMap.entries()) {
+            const delta = Math.round(Number(rRow.returnProfitDelta) || 0);
+            if (dStr === todayStr) todayProfit = Math.round(todayProfit + delta);
+            if (dStr === yesterdayStr) yesterdayProfit = Math.round(yesterdayProfit + delta);
+            if (dStr >= startTrendStr && dStr <= todayStr) {
+                trendProfitMap.set(dStr, Math.round((trendProfitMap.get(dStr) || 0) + delta));
+            }
+        }
+        for (const [dStr, resRow] of windowResolutionsMap.entries()) {
+            const delta = Math.round(Number(resRow.resolutionProfitDelta) || 0);
+            if (dStr === todayStr) todayProfit = Math.round(todayProfit + delta);
+            if (dStr === yesterdayStr) yesterdayProfit = Math.round(yesterdayProfit + delta);
+            if (dStr >= startTrendStr && dStr <= todayStr) {
+                trendProfitMap.set(dStr, Math.round((trendProfitMap.get(dStr) || 0) + delta));
+            }
+        }
+
         const todayProfitMargin = todaySales > 0 ? Math.round((todayProfit / todaySales) * 1000) / 10 : 0;
 
         // 4. Process Tier 2: Sales Velocity Trend (complete array without missing days)
         const trendMap = new Map((sFacet.trend || []).map(t => [t._id, t]));
         const points = [];
         let trendTotalRevenue = 0;
+        let trendTotalRefund = 0;
         let trendTotalProfit = 0;
         let trendTotalOrders = 0;
         let peakDay = { date: '', label: '', sales: 0 };
@@ -647,13 +798,16 @@ const getOverview = async (req, res) => {
             const label = dObj.toLocaleDateString('en-US', { month: 'short', day: '2-digit', timeZone });
             const dayName = dObj.toLocaleDateString('en-US', { weekday: 'short', timeZone });
             const match = trendMap.get(dStr);
+            const retMatch = windowReturnsMap.get(dStr);
             const sales = match ? match.sales : 0;
             const collection = match ? match.collection : 0;
+            const refund = retMatch ? round2(retMatch.cashRefunded || 0) : 0;
             const profit = trendProfitMap.get(dStr) || 0;
             const orders = match ? match.orders : 0;
             const units = match ? match.units : 0;
 
             trendTotalRevenue += sales;
+            trendTotalRefund = round2(trendTotalRefund + refund);
             trendTotalProfit = Math.round(trendTotalProfit + profit);
             trendTotalOrders += orders;
             if (sales >= peakDay.sales) {
@@ -666,6 +820,7 @@ const getOverview = async (req, res) => {
                 dayName,
                 sales,
                 collection,
+                refund,
                 profit,
                 orders,
                 units
@@ -674,11 +829,34 @@ const getOverview = async (req, res) => {
 
         // 5. Process Tier 3: Overall Leaderboard & Inventory Alerts
         const lifetimeTotal = sFacet.lifetimeSummary?.[0]?.totalRevenue || 0;
-        const topSellingProducts = (sFacet.topProducts || []).map((p, idx) => ({
-            rank: idx + 1,
-            ...p,
-            revenueShare: lifetimeTotal > 0 ? Math.round((p.totalRevenue / lifetimeTotal) * 1000) / 10 : 0
-        }));
+        const lifetimeReturnStats = rFacet.lifetime?.[0] || {
+            lifetimeRefund: 0,
+            lifetimeReturnCredit: 0,
+            pendingSupplierUnits: 0
+        };
+        const returnedByProductMap = new Map(
+            (rFacet.byProduct || []).map((b) => [String(b._id || ''), b])
+        );
+        const topSellingProducts = (sFacet.topProducts || [])
+            .map((p) => {
+                const pidKey = p.productId ? String(p.productId) : '';
+                const retInfo = pidKey ? returnedByProductMap.get(pidKey) : null;
+                const netUnits = Math.max(0, (Number(p.unitsSold) || 0) - (Number(retInfo?.returnedUnits) || 0));
+                const netRev = Math.max(0, round2((Number(p.totalRevenue) || 0) - (Number(retInfo?.refundedRevenue) || 0)));
+                return {
+                    ...p,
+                    unitsSold: netUnits,
+                    totalRevenue: netRev
+                };
+            })
+            .filter((p) => p.unitsSold > 0 || p.totalRevenue > 0)
+            .sort((a, b) => b.totalRevenue - a.totalRevenue)
+            .slice(0, 10)
+            .map((p, idx) => ({
+                rank: idx + 1,
+                ...p,
+                revenueShare: lifetimeTotal > 0 ? Math.round((p.totalRevenue / lifetimeTotal) * 1000) / 10 : 0
+            }));
 
         const alerts = pFacet.alerts || [];
         const outOfStockCount = alerts.filter(a => a.status === 'OUT_OF_STOCK').length;
@@ -696,6 +874,8 @@ const getOverview = async (req, res) => {
             lifetimeCollection: sFacet.lifetimeSummary?.[0]?.totalCollection || 0,
             lifetimePaid: sFacet.lifetimeSummary?.[0]?.totalCollection || 0,
             lifetimeDue: sFacet.lifetimeSummary?.[0]?.totalDue || 0,
+            lifetimeRefund: round2(lifetimeReturnStats.lifetimeRefund || 0),
+            pendingSupplierUnits: Number(lifetimeReturnStats.pendingSupplierUnits) || 0,
             lifetimeOrders: sFacet.lifetimeSummary?.[0]?.totalOrders || 0
         };
 
@@ -705,6 +885,7 @@ const getOverview = async (req, res) => {
             days: daysCount,
             timeframe: `Last ${daysCount} Days`,
             totalRevenue: trendTotalRevenue,
+            totalRefund: trendTotalRefund,
             totalProfit: trendTotalProfit,
             dailyAverage: Math.round(trendTotalRevenue / daysCount),
             dailyAvgProfit: Math.round(trendTotalProfit / daysCount),
@@ -713,6 +894,7 @@ const getOverview = async (req, res) => {
             peakDay,
             summary: {
                 totalRevenue: trendTotalRevenue,
+                totalRefund: trendTotalRefund,
                 totalProfit: trendTotalProfit,
                 dailyAverage: Math.round(trendTotalRevenue / daysCount),
                 dailyAvgProfit: Math.round(trendTotalProfit / daysCount),
@@ -729,6 +911,9 @@ const getOverview = async (req, res) => {
             date: todayStr,
             todayStats: {
                 todaySales,
+                todayRefund,
+                todayReturnCredit,
+                todayReturnedUnits,
                 todayProfit,
                 todayCost,
                 profitMargin: todayProfitMargin,
@@ -737,6 +922,7 @@ const getOverview = async (req, res) => {
                 soldUnits,
                 uniqueProductsSold,
                 yesterdaySales,
+                yesterdayRefund,
                 yesterdayProfit,
                 yesterdayCollection,
                 yesterdayDueCollection,
@@ -744,6 +930,7 @@ const getOverview = async (req, res) => {
                 yesterdayUniqueProductsSold,
                 percentageChanges: {
                     sales: calcPercentageChange(todaySales, yesterdaySales),
+                    refund: calcPercentageChange(todayRefund, yesterdayRefund),
                     profit: calcPercentageChange(todayProfit, yesterdayProfit),
                     collection: calcPercentageChange(todayCollection, yesterdayCollection),
                     dueCollection: calcPercentageChange(todayDueCollection, yesterdayDueCollection),

@@ -3,6 +3,8 @@ function ensureIndexes({
     productCollection,
     purchaseCollection,
     purchaseReturnCollection,
+    returnCollection,
+    damagedItemCollection,
     supplierCollection,
     salesCollection,
     signupTokenCollection
@@ -69,6 +71,24 @@ function ensureIndexes({
         signupTokenCollection.createIndex({ expiresAt: 1 }).catch(() => { });
         signupTokenCollection.createIndex({ createdAt: -1 }).catch(() => { });
         signupTokenCollection.createIndex({ status: 1 }).catch(() => { });
+    }
+    if (damagedItemCollection) {
+        damagedItemCollection.createIndex({ damagedNo: 1 }, { unique: true }).catch(err => console.error("Error creating damagedItems index:", err));
+        damagedItemCollection.createIndex({ productId: 1, status: 1, createdAt: -1 }).catch(() => { });
+        damagedItemCollection.createIndex({ productIdStr: 1, status: 1 }).catch(() => { });
+        damagedItemCollection.createIndex({ saleId: 1 }).catch(() => { });
+        damagedItemCollection.createIndex({ returnNo: 1 }).catch(() => { });
+        damagedItemCollection.createIndex({ status: 1, createdAt: -1 }).catch(() => { });
+    }
+    if (returnCollection) {
+        returnCollection.createIndex({ returnNo: 1 }, { unique: true }).catch(err => console.error("Error creating returns returnNo index:", err));
+        returnCollection.createIndex({ status: 1, createdAt: -1 }).catch(() => { });
+        returnCollection.createIndex({ productIdStr: 1, status: 1 }).catch(() => { });
+        returnCollection.createIndex({ supplierIdStr: 1, status: 1 }).catch(() => { });
+        returnCollection.createIndex({ saleIdStr: 1 }).catch(() => { });
+        returnCollection.createIndex({ returnDateStr: 1 }).catch(() => { });
+        returnCollection.createIndex({ "imeis.imei1": 1 }).catch(() => { });
+        returnCollection.createIndex({ barcode: 1 }).catch(() => { });
     }
 }
 

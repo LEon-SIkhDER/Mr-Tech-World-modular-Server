@@ -1,0 +1,2127 @@
+const { ObjectId } = require('mongodb');
+const crypto = require('crypto');
+const { getCollections } = require('../../config/db');
+const { deductBatchCost, getBatchFallbackUnitCost } = require('../../utils/batchCost');
+const {
+    normalizeImeiObj,
+    getImeiLowerKey,
+    findMatchingVariantIndex,
+    restockVariantInventory
+} = require('../../utils/restockInventory');
+
+const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
+
+const ALLOWED_REFUND_METHODS = [
+    'Cash',
+    'bKash',
+    'Nagad',
+    'Card',
+    'Rocket',
+    'Bank Transfer',
+    'Others'
+];
+
+const ALLOWED_SUPPLIER_METHODS = [
+    'Cash',
+    'Bank Transfer',
+    'bKash',
+    'Nagad',
+    'Rocket',
+    'Supplier Credit'
+];
+
+function formatDhakaDateStr(dateObj, timeZone = 'Asia/Dhaka') {
+    try {
+        return new Date(dateObj).toLocaleDateString('en-CA', { timeZone });
+    } catch {
+        return new Date().toISOString().slice(0, 10);
+    }
+}
+
+async function generateUniqueSaleReturnNo(returnCollection, localSet = new Set()) {
+    const chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    while (true) {
+        let code = '';
+        for (let i = 0; i < 5; i++) {
+            code += chars[crypto.randomInt(0, chars.length)];
+        }
+        const candidate = `SRET-${code}`;
+        if (localSet.has(candidate)) continue;
+        const exists = await returnCollection.findOne(
+            { returnNo: candidate },
+            { projection: { _id: 1 } }
+        );
+        if (!exists) {
+            localSet.add(candidate);
+            return candidate;
+        }
+    }
+}
+
+function resolveProductImage(prod, saleItem) {
+    if (saleItem?.image && typeof saleItem.image === 'string') return saleItem.image;
+    if (!prod) return '';
+    if (typeof prod.image === 'string' && prod.image) return prod.image;
+    if (Array.isArray(prod.images) && prod.images.length > 0) {
+        const first = prod.images[0];
+        return typeof first === 'object' && first !== null ? (first.url || '') : String(first || '');
+    }
+    return '';
+}
+
+/**
+ * Resolves supplier, purchase invoice, base purchase price, and unit COGS for a sale item.
+ */
+function resolveOriginBatchAndCost(saleItem, product, purchasesForProduct, returnedImeis = []) {
+    const returnedImeiKeys = new Set(
+        (Array.isArray(returnedImeis) ? returnedImeis : [])
+            .map(getImeiLowerKey)
+            .filter(Boolean)
+    );
+    const saleItemImeiKeys = new Set(
+        (Array.isArray(saleItem?.imeis) ? saleItem.imeis : [])
+            .map(getImeiLowerKey)
+            .filter(Boolean)
+    );
+    const targetImeiKeys = returnedImeiKeys.size > 0 ? returnedImeiKeys : saleItemImeiKeys;
+
+    let matchedVariant = null;
+    if (product && Array.isArray(product.variants) && product.variants.length > 0) {
+        const vIdx = findMatchingVariantIndex(product.variants, saleItem);
+        matchedVariant = vIdx !== -1 ? product.variants[vIdx] : product.variants[0];
+    }
+
+    const batches = Array.isArray(matchedVariant?.batches) ? matchedVariant.batches : [];
+    let matchedBatch = null;
+
+    // 1. Exact IMEI match in product batches
+    if (targetImeiKeys.size > 0 && batches.length > 0) {
+        matchedBatch = batches.find(
+            (b) =>
+                Array.isArray(b.imeis) &&
+                b.imeis.some((bi) => targetImeiKeys.has(getImeiLowerKey(bi)))
+        );
+    }
+
+    // 2. Exact IMEI match in purchaseCollection (important because sold IMEIs were removed from batch.imeis!)
+    let matchedPurchase = null;
+    let matchedPurchaseVariant = null;
+    if (Array.isArray(purchasesForProduct) && purchasesForProduct.length > 0) {
+        if (targetImeiKeys.size > 0) {
+            for (const pur of purchasesForProduct) {
+                const pVars = Array.isArray(pur.variants) ? pur.variants : [];
+                const foundVar = pVars.find(
+                    (pv) =>
+                        Array.isArray(pv.imeis) &&
+                        pv.imeis.some((pi) => targetImeiKeys.has(getImeiLowerKey(pi)))
+                );
+                if (foundVar) {
+                    matchedPurchase = pur;
+                    matchedPurchaseVariant = foundVar;
+                    break;
+                }
+            }
+        }
+
+        // Fallback: match purchase by saved supplierId / invoiceNo or barcode / variantId
+        if (!matchedPurchase) {
+            const sVarId = String(saleItem?.variantId || '').trim();
+            const sBarcode = String(saleItem?.barcode || '').trim().toLowerCase();
+            const sTitle = String(saleItem?.variantTitle || '').trim().toLowerCase();
+            const targetBase = Number(saleItem?.baseCostPrice);
+
+            for (const pur of purchasesForProduct) {
+                if (pur.isExchange || pur.purchaseType === 'exchange') continue;
+                const pVars = Array.isArray(pur.variants) ? pur.variants : [];
+                const foundVar = pVars.find((pv) => {
+                    const idHit = sVarId && String(pv.variantId || '').trim() === sVarId;
+                    const barHit = sBarcode && String(pv.barcode || '').trim().toLowerCase() === sBarcode;
+                    const titleHit = sTitle && String(pv.title || '').trim().toLowerCase() === sTitle;
+                    const singleHit = pVars.length === 1 && (!matchedVariant || (product?.variants?.length || 0) <= 1);
+                    return idHit || barHit || titleHit || singleHit;
+                });
+                if (foundVar) {
+                    if (Number.isFinite(targetBase) && targetBase > 0 && Number(foundVar.purchasePrice) === targetBase) {
+                        matchedPurchase = pur;
+                        matchedPurchaseVariant = foundVar;
+                        break;
+                    }
+                    if (!matchedPurchase) {
+                        matchedPurchase = pur;
+                        matchedPurchaseVariant = foundVar;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Fallback batch match by baseCostPrice or latest non-return vendor batch
+    if (!matchedBatch && batches.length > 0) {
+        const targetBase = Number(saleItem?.baseCostPrice);
+        if (Number.isFinite(targetBase) && targetBase > 0) {
+            for (let i = batches.length - 1; i >= 0; i--) {
+                const b = batches[i];
+                if (b.supplierType !== 'return' && Number(b.purchasePrice) === targetBase) {
+                    matchedBatch = b;
+                    break;
+                }
+            }
+        }
+        if (!matchedBatch) {
+            for (let i = batches.length - 1; i >= 0; i--) {
+                if (batches[i].supplierType !== 'return' && (batches[i].supplierId || batches[i].supplierName)) {
+                    matchedBatch = batches[i];
+                    break;
+                }
+            }
+        }
+        if (!matchedBatch) {
+            matchedBatch = batches[batches.length - 1];
+        }
+    }
+
+    const rawSupId =
+        saleItem?.supplierId ||
+        matchedPurchase?.supplierId ||
+        matchedPurchase?.supplier?.supplierId ||
+        matchedBatch?.supplierId ||
+        null;
+    const supplierIdStr = rawSupId ? String(rawSupId).trim() : '';
+    const supplierId = supplierIdStr && ObjectId.isValid(supplierIdStr) ? new ObjectId(supplierIdStr) : null;
+    const supplierName = (
+        saleItem?.supplierName ||
+        matchedPurchase?.supplierName ||
+        matchedPurchase?.supplier?.name ||
+        (typeof matchedPurchase?.supplier === 'string' ? matchedPurchase.supplier : '') ||
+        (matchedBatch?.supplierType !== 'return' ? matchedBatch?.supplierName : '') ||
+        product?.supplierName ||
+        ''
+    ).trim();
+
+    const purchaseId = matchedPurchase?._id || null;
+    const purchaseInvoiceNo = String(
+        saleItem?.purchaseInvoiceNo ||
+        matchedPurchase?.invoiceNo ||
+        (matchedBatch?.supplierType !== 'return' ? matchedBatch?.invoiceNo : '') ||
+        ''
+    ).trim();
+
+    const origQty = Math.max(1, Number(saleItem?.quantity) || 1);
+    const savedUnitBase =
+        saleItem?.baseCostPrice !== undefined && Number(saleItem.baseCostPrice) > 0
+            ? Number(saleItem.baseCostPrice)
+            : Number(matchedPurchaseVariant?.purchasePrice || matchedBatch?.purchasePrice || 0);
+
+    let savedUnitCost = 0;
+    if (saleItem?.costPrice !== undefined && saleItem?.costPrice !== null && Number.isFinite(Number(saleItem.costPrice)) && Number(saleItem.costPrice) > 0) {
+        savedUnitCost = Math.round(Number(saleItem.costPrice));
+    } else if (saleItem?.totalCost !== undefined && saleItem?.totalCost !== null && Number(saleItem.totalCost) > 0) {
+        savedUnitCost = Math.round(Number(saleItem.totalCost) / origQty);
+    } else if (matchedBatch) {
+        savedUnitCost = getBatchFallbackUnitCost(matchedBatch);
+    } else if (savedUnitBase > 0) {
+        savedUnitCost = Math.round(savedUnitBase);
+    }
+
+    const unitPurchasePrice = Math.round(savedUnitBase > 0 ? savedUnitBase : savedUnitCost);
+    const unitCostPrice = Math.round(savedUnitCost > 0 ? savedUnitCost : unitPurchasePrice);
+
+    return {
+        matchedVariant,
+        supplierId,
+        supplierIdStr: supplierId ? supplierId.toString() : supplierIdStr,
+        supplierName,
+        purchaseId,
+        purchaseInvoiceNo,
+        unitPurchasePrice,
+        unitCostPrice
+    };
+}
+
+/**
+ * Deducts replacement unit(s) from a product variant (FIFO or exact replacement IMEIs)
+ * and returns { updatedVariant, totalCost }.
+ */
+function deductReplacementFromVariant(variant, deductQty, replacementImeis = [], now = new Date()) {
+    const repImeiSet = new Set(
+        (Array.isArray(replacementImeis) ? replacementImeis : [])
+            .map(getImeiLowerKey)
+            .filter(Boolean)
+    );
+
+    const filterImeis = (list) =>
+        Array.isArray(list) && repImeiSet.size > 0
+            ? list.filter((bi) => {
+                  const im1 = typeof bi === 'object' ? String(bi.imei1 || '').trim().toLowerCase() : String(bi || '').trim().toLowerCase();
+                  const im2 = typeof bi === 'object' ? String(bi.imei2 || '').trim().toLowerCase() : '';
+                  return (!im1 || !repImeiSet.has(im1)) && (!im2 || !repImeiSet.has(im2));
+              })
+            : list;
+
+    const firstPositiveBatch = (variant.batches || []).find((b) => (Number(b.purchasePrice) || 0) > 0);
+    const fallbackEffectiveUnitCost = firstPositiveBatch
+        ? getBatchFallbackUnitCost(firstPositiveBatch)
+        : Math.round(Number(variant.purchasePrice ?? 0) || 0);
+
+    let qtyToDeduct = deductQty;
+    let deductedQty = 0;
+    let deductedTotalCost = 0;
+    const workingBatches = (variant.batches || []).map((b) => ({ ...b }));
+
+    // Pass 1: exact IMEI batch deduction
+    if (repImeiSet.size > 0) {
+        for (let bIdx = 0; bIdx < workingBatches.length; bIdx++) {
+            if (qtyToDeduct <= 0) break;
+            const batch = workingBatches[bIdx];
+            const available = Number(batch.remainingQuantity) || 0;
+            if (available <= 0 || !Array.isArray(batch.imeis) || batch.imeis.length === 0) continue;
+
+            const matchedCount = batch.imeis.reduce((cnt, bi) => {
+                const im1 = typeof bi === 'object' ? String(bi.imei1 || '').trim().toLowerCase() : String(bi || '').trim().toLowerCase();
+                const im2 = typeof bi === 'object' ? String(bi.imei2 || '').trim().toLowerCase() : '';
+                const hit = (im1 && repImeiSet.has(im1)) || (im2 && repImeiSet.has(im2));
+                return cnt + (hit ? 1 : 0);
+            }, 0);
+
+            if (matchedCount <= 0) continue;
+            const step = deductBatchCost(batch, Math.min(matchedCount, qtyToDeduct));
+            qtyToDeduct -= step.deducted;
+            deductedQty += step.deducted;
+            deductedTotalCost += step.totalCost;
+
+            workingBatches[bIdx] = {
+                ...batch,
+                remainingQuantity: step.nextRemainingQuantity,
+                ...(batch.remainingExtraCost !== undefined || batch.allocatedExtraCost !== undefined
+                    ? { remainingExtraCost: step.nextRemainingExtraCost }
+                    : {}),
+                imeis: filterImeis(batch.imeis)
+            };
+        }
+    }
+
+    // Pass 2: FIFO batch deduction
+    for (let bIdx = 0; bIdx < workingBatches.length; bIdx++) {
+        const batch = workingBatches[bIdx];
+        if (qtyToDeduct > 0) {
+            const available = Number(batch.remainingQuantity) || 0;
+            if (available > 0) {
+                const step = deductBatchCost(batch, qtyToDeduct);
+                qtyToDeduct -= step.deducted;
+                deductedQty += step.deducted;
+                deductedTotalCost += step.totalCost;
+
+                workingBatches[bIdx] = {
+                    ...batch,
+                    remainingQuantity: step.nextRemainingQuantity,
+                    ...(batch.remainingExtraCost !== undefined || batch.allocatedExtraCost !== undefined
+                        ? { remainingExtraCost: step.nextRemainingExtraCost }
+                        : {}),
+                    ...(batch.imeis !== undefined ? { imeis: filterImeis(batch.imeis) } : {})
+                };
+                continue;
+            }
+        }
+        if (repImeiSet.size > 0 && Array.isArray(batch.imeis)) {
+            workingBatches[bIdx] = {
+                ...batch,
+                imeis: filterImeis(batch.imeis)
+            };
+        }
+    }
+
+    const unbatched = Math.max(0, deductQty - deductedQty);
+    const totalCost = Math.round(deductedTotalCost + unbatched * fallbackEffectiveUnitCost);
+
+    return {
+        updatedVariant: {
+            ...variant,
+            quantity: Math.max(0, (Number(variant.quantity) || 0) - deductQty),
+            batches: workingBatches,
+            imeis: filterImeis(variant.imeis),
+            updatedAt: now
+        },
+        totalCost
+    };
+}
+
+/**
+ * Recomputes a sale's effective totalCost and grossProfit across all 9 return cases.
+ */
+function computeSaleFinancialsAfterReturns(sale, allSaleReturns, productMap, purchasesByProductMap) {
+    const items = Array.isArray(sale?.items) ? sale.items : [];
+    const totalPayable = round2(Math.max(0, Number(sale?.totalPayable) || 0));
+    const deliveryFee = round2(Math.max(0, Number(sale?.deliveryFee) || 0));
+    const totalRefundCredit = round2(Math.max(0, Number(sale?.refundAmount) || 0));
+
+    // Original cost of all sold items at the time of sale
+    let originalSaleCost = 0;
+    for (const it of items) {
+        const origQty = Math.max(1, Number(it?.quantity) || 1);
+        if (it?.totalCost !== undefined && it?.totalCost !== null && Number.isFinite(Number(it.totalCost))) {
+            originalSaleCost += Math.round(Number(it.totalCost));
+        } else if (it?.costPrice !== undefined && it?.costPrice !== null && Number.isFinite(Number(it.costPrice))) {
+            originalSaleCost += Math.round(Number(it.costPrice) * origQty);
+        } else {
+            const pidStr = it?.productId ? String(it.productId) : '';
+            const prod = pidStr ? productMap.get(pidStr) : null;
+            const purs = pidStr ? (purchasesByProductMap.get(pidStr) || []) : [];
+            const resolved = resolveOriginBatchAndCost(it, prod, purs, []);
+            originalSaleCost += Math.round(resolved.unitCostPrice * origQty);
+        }
+    }
+
+    let costAdjustments = 0;
+    for (const ret of (Array.isArray(allSaleReturns) ? allSaleReturns : [])) {
+        if (ret && ret.newReturnEngine === true) {
+            const repCost = Math.round(Number(ret.replacementCost) || 0);
+            const recCost = Math.round(Number(ret.recoveredAssetCost) || 0);
+            costAdjustments += (repCost - recCost);
+        } else if (ret) {
+            // Legacy return record compatibility
+            const legacyItems = Array.isArray(ret.items) ? ret.items : [];
+            if (ret.restock !== false) {
+                for (const li of legacyItems) {
+                    const matchedSaleItem = items[li.itemIndex] || items.find((x) => String(x.productId) === String(li.productId));
+                    const uCost = Number(matchedSaleItem?.costPrice) || 0;
+                    costAdjustments -= Math.round(uCost * (Number(li.quantity) || 0));
+                }
+            }
+        }
+    }
+
+    const netMerchRevenue = round2(Math.max(0, totalPayable - deliveryFee - totalRefundCredit));
+    const effectiveTotalCost = Math.round(Math.max(0, originalSaleCost + costAdjustments));
+    const grossProfit = Math.round(netMerchRevenue - effectiveTotalCost);
+
+    return {
+        originalSaleCost,
+        effectiveTotalCost,
+        grossProfit
+    };
+}
+
+/**
+ * GET /sales/:id/return-context
+ * Provides live stock, available replacement IMEIs, and detected supplier/purchasePrice per sale item
+ * so ReturnSaleModal can handle barcode/IMEI scanning, replacement unit selection, and supplier routing.
+ */
+const getSaleReturnContext = async (req, res) => {
+    const { salesCollection, productCollection, purchaseCollection, supplierCollection } = getCollections();
+
+    try {
+        const id = String(req.params.id || '').trim();
+        if (!id) {
+            return res.status(400).send({ success: false, message: 'Sale ID is required' });
+        }
+
+        const query = ObjectId.isValid(id)
+            ? { $or: [{ _id: new ObjectId(id) }, { invoiceNo: id }] }
+            : { invoiceNo: id };
+
+        const sale = await salesCollection.findOne(query);
+        if (!sale) {
+            return res.status(404).send({ success: false, message: 'Sale record not found' });
+        }
+
+        const saleItems = Array.isArray(sale.items) ? sale.items : [];
+        const prodIdObjs = [
+            ...new Set(
+                saleItems
+                    .map((it) => it?.productId)
+                    .filter((pid) => pid && ObjectId.isValid(pid))
+                    .map((pid) => String(pid))
+            )
+        ].map((pid) => new ObjectId(pid));
+
+        const [products, purchases, suppliers] = await Promise.all([
+            prodIdObjs.length > 0
+                ? productCollection.find({ _id: { $in: prodIdObjs } }).toArray()
+                : Promise.resolve([]),
+            prodIdObjs.length > 0
+                ? purchaseCollection
+                      .find({
+                          $or: [
+                              { productId: { $in: prodIdObjs } },
+                              { productId: { $in: prodIdObjs.map((x) => x.toString()) } }
+                          ]
+                      })
+                      .sort({ createdAt: -1 })
+                      .toArray()
+                : Promise.resolve([]),
+            supplierCollection.find({}, { projection: { name: 1, phone: 1 } }).sort({ name: 1 }).toArray()
+        ]);
+
+        const productMap = new Map(products.map((p) => [p._id.toString(), p]));
+        const purchasesByProd = new Map();
+        for (const pur of purchases) {
+            const key = pur.productId ? String(pur.productId) : '';
+            if (!key) continue;
+            if (!purchasesByProd.has(key)) purchasesByProd.set(key, []);
+            purchasesByProd.get(key).push(pur);
+        }
+
+        const itemContexts = saleItems.map((it, idx) => {
+            const pidStr = it?.productId ? String(it.productId) : '';
+            const prod = pidStr ? productMap.get(pidStr) : null;
+            const purs = pidStr ? (purchasesByProd.get(pidStr) || []) : [];
+            const origin = resolveOriginBatchAndCost(it, prod, purs, []);
+            const variant = origin.matchedVariant;
+
+            const availableStock = Math.max(0, Number(variant?.quantity) || 0);
+            const availableReplacementImeis = (Array.isArray(variant?.imeis) ? variant.imeis : [])
+                .map(normalizeImeiObj)
+                .filter(Boolean);
+
+            return {
+                itemIndex: idx,
+                productId: pidStr || null,
+                variantId: variant?.variantId || it?.variantId || '',
+                variantTitle: variant?.title || it?.variantTitle || 'Standard',
+                barcode: variant?.barcode || it?.barcode || '',
+                hasImei: Boolean(prod?.hasImei || (Array.isArray(it?.imeis) && it.imeis.length > 0)),
+                availableStock,
+                availableReplacementImeis,
+                supplierId: origin.supplierIdStr || '',
+                supplierName: origin.supplierName || '',
+                unitPurchasePrice: origin.unitPurchasePrice,
+                unitCostPrice: origin.unitCostPrice,
+                purchaseInvoiceNo: origin.purchaseInvoiceNo
+            };
+        });
+
+        res.send({
+            success: true,
+            saleId: sale._id,
+            invoiceNo: sale.invoiceNo,
+            items: itemContexts,
+            suppliers
+        });
+    } catch (err) {
+        console.error('Error fetching sale return context:', err);
+        res.status(500).send({ success: false, message: 'Failed to load sale return context' });
+    }
+};
+
+/**
+ * POST /sales/:id/return
+ * Full 9-case customer return & replacement engine storing records in `returns` collection.
+ */
+const processSaleReturn = async (req, res) => {
+    const {
+        salesCollection,
+        productCollection,
+        purchaseCollection,
+        supplierCollection,
+        returnCollection
+    } = getCollections();
+
+    try {
+        const id = String(req.params.id || '').trim();
+        if (!id) {
+            return res.status(400).send({ success: false, message: 'Sale ID is required' });
+        }
+
+        const query = ObjectId.isValid(id)
+            ? { $or: [{ _id: new ObjectId(id) }, { invoiceNo: id }] }
+            : { invoiceNo: id };
+
+        const sale = await salesCollection.findOne(query);
+        if (!sale) {
+            return res.status(404).send({ success: false, message: 'Sale record not found' });
+        }
+
+        if (String(sale.orderStatus || '').toLowerCase() === 'cancelled') {
+            return res.status(400).send({ success: false, message: 'Cannot return a cancelled sale' });
+        }
+
+        if (sale.isExchange === true || String(sale.saleType || '').toLowerCase() === 'exchange') {
+            return res.status(400).send({
+                success: false,
+                message: 'Exchange sales must be managed from the Exchange module'
+            });
+        }
+
+        const saleItems = Array.isArray(sale.items) ? sale.items : [];
+        if (saleItems.length === 0) {
+            return res.status(400).send({ success: false, message: 'Sale has no items to return' });
+        }
+
+        const allAlreadyReturned = saleItems.every(
+            (it) => (Number(it?.returnedQuantity) || 0) >= Math.max(1, Number(it?.quantity) || 1)
+        );
+        if (String(sale.returnStatus || 'none').toLowerCase() === 'fully_returned' || allAlreadyReturned) {
+            return res.status(400).send({
+                success: false,
+                message: 'All items in this sale have already been returned'
+            });
+        }
+
+        const reqItems = Array.isArray(req.body?.items) ? req.body.items : [];
+        if (reqItems.length === 0) {
+            return res.status(400).send({
+                success: false,
+                message: 'Please select at least one product to return'
+            });
+        }
+
+        // Customer Action: 'refund' | 'replace'
+        const customerAction = String(req.body?.customerAction || 'refund').trim().toLowerCase() === 'replace'
+            ? 'replace'
+            : 'refund';
+
+        // Damage Disposition:
+        // - 'pending_supplier_return' (Checkbox 1: damaged & will return to supplier)
+        // - 'damaged_loss'            (Checkbox 2: damaged & will NOT return to supplier)
+        // - 'restocked'               (Neither checkbox: healthy direct resellable stock)
+        let disposition = String(req.body?.disposition || '').trim().toLowerCase();
+        if (!['restocked', 'pending_supplier_return', 'damaged_loss'].includes(disposition)) {
+            if (req.body?.markDamagedReturnToSupplier === true) {
+                disposition = 'pending_supplier_return';
+            } else if (req.body?.markDamagedNoSupplierReturn === true) {
+                disposition = 'damaged_loss';
+            } else if (req.body?.restock === false) {
+                disposition = 'damaged_loss';
+            } else {
+                disposition = 'restocked';
+            }
+        }
+
+        const isDamaged = disposition !== 'restocked';
+        const willReturnToSupplier = disposition === 'pending_supplier_return';
+
+        // Preload referenced products, purchases, and optional override supplier
+        const prodIdStrings = [
+            ...new Set(
+                saleItems
+                    .map((it) => it?.productId)
+                    .filter((pid) => pid && ObjectId.isValid(pid))
+                    .map((pid) => String(pid))
+            )
+        ];
+        const prodIdObjs = prodIdStrings.map((pid) => new ObjectId(pid));
+
+        const overrideSupplierIdRaw = String(req.body?.supplierId || '').trim();
+        let overrideSupplierDoc = null;
+        if (overrideSupplierIdRaw && ObjectId.isValid(overrideSupplierIdRaw)) {
+            overrideSupplierDoc = await supplierCollection.findOne({ _id: new ObjectId(overrideSupplierIdRaw) });
+        }
+
+        const [fetchedProducts, fetchedPurchases] = await Promise.all([
+            prodIdObjs.length > 0
+                ? productCollection.find({ _id: { $in: prodIdObjs } }).toArray()
+                : Promise.resolve([]),
+            prodIdObjs.length > 0
+                ? purchaseCollection
+                      .find({
+                          $or: [
+                              { productId: { $in: prodIdObjs } },
+                              { productId: { $in: prodIdStrings } }
+                          ]
+                      })
+                      .sort({ createdAt: -1 })
+                      .toArray()
+                : Promise.resolve([])
+        ]);
+
+        const productMap = new Map(fetchedProducts.map((p) => [p._id.toString(), p]));
+        const purchasesByProd = new Map();
+        for (const pur of fetchedPurchases) {
+            const key = pur.productId ? String(pur.productId) : '';
+            if (!key) continue;
+            if (!purchasesByProd.has(key)) purchasesByProd.set(key, []);
+            purchasesByProd.get(key).push(pur);
+        }
+
+        // Validate each requested return line item
+        const seenIndices = new Set();
+        const validatedEntries = [];
+
+        for (const reqItem of reqItems) {
+            const itemIndex = Number(reqItem?.itemIndex);
+            if (!Number.isInteger(itemIndex) || itemIndex < 0 || itemIndex >= saleItems.length) {
+                return res.status(400).send({
+                    success: false,
+                    message: 'Invalid item index in return request'
+                });
+            }
+            if (seenIndices.has(itemIndex)) {
+                return res.status(400).send({
+                    success: false,
+                    message: 'Duplicate item index in return request'
+                });
+            }
+            seenIndices.add(itemIndex);
+
+            const saleItem = saleItems[itemIndex];
+            const origQty = Math.max(1, Number(saleItem.quantity) || 1);
+            const alreadyReturnedQty = Math.max(0, Number(saleItem.returnedQuantity) || 0);
+            const remainingQty = Math.max(0, origQty - alreadyReturnedQty);
+
+            const reqQty = Number(reqItem?.quantity);
+            if (!Number.isInteger(reqQty) || reqQty < 1 || reqQty > remainingQty) {
+                return res.status(400).send({
+                    success: false,
+                    message: `Invalid return quantity for ${saleItem.name || 'item'} (max ${remainingQty})`
+                });
+            }
+
+            const soldImeis = Array.isArray(saleItem.imeis)
+                ? saleItem.imeis.map(normalizeImeiObj).filter(Boolean)
+                : [];
+            const alreadyReturnedImeis = Array.isArray(saleItem.returnedImeis)
+                ? saleItem.returnedImeis
+                : [];
+
+            let matchedImeis = [];
+            if (soldImeis.length > 0) {
+                const reqImeis = Array.isArray(reqItem?.imeis) ? reqItem.imeis : [];
+                if (reqImeis.length !== reqQty) {
+                    return res.status(400).send({
+                        success: false,
+                        message: `Please select ${reqQty} IMEI(s) to return for ${saleItem.name || 'item'}`
+                    });
+                }
+
+                const soldImeiMap = new Map(soldImeis.map((im) => [im.imei1.toLowerCase(), im]));
+                const returnedKeySet = new Set(alreadyReturnedImeis.map(getImeiLowerKey).filter(Boolean));
+                const pickedKeys = new Set();
+
+                for (const rawIm of reqImeis) {
+                    const key = getImeiLowerKey(rawIm);
+                    if (!key || !soldImeiMap.has(key)) {
+                        return res.status(400).send({
+                            success: false,
+                            message: `IMEI "${rawIm?.imei1 || rawIm}" was not sold on this invoice for ${saleItem.name || 'item'}`
+                        });
+                    }
+                    if (returnedKeySet.has(key)) {
+                        return res.status(400).send({
+                            success: false,
+                            message: `IMEI "${soldImeiMap.get(key).imei1}" has already been returned`
+                        });
+                    }
+                    if (pickedKeys.has(key)) {
+                        return res.status(400).send({
+                            success: false,
+                            message: `Duplicate IMEI "${soldImeiMap.get(key).imei1}" selected`
+                        });
+                    }
+                    pickedKeys.add(key);
+                    matchedImeis.push(soldImeiMap.get(key));
+                }
+            }
+
+            // Validate replacement stock & replacement IMEIs if customerAction === 'replace'
+            const pidStr = saleItem?.productId ? String(saleItem.productId) : '';
+            const prod = pidStr ? productMap.get(pidStr) : null;
+            const vIdx = prod && Array.isArray(prod.variants) ? findMatchingVariantIndex(prod.variants, saleItem) : -1;
+            const variant = vIdx !== -1 ? prod.variants[vIdx] : null;
+
+            let matchedReplacementImeis = [];
+            if (customerAction === 'replace') {
+                if (!prod || !variant) {
+                    return res.status(400).send({
+                        success: false,
+                        message: `Catalog product "${saleItem.name || 'Item'}" not found for replacement`
+                    });
+                }
+                const liveStock = Math.max(0, Number(variant.quantity) || 0);
+                if (liveStock < reqQty) {
+                    return res.status(400).send({
+                        success: false,
+                        message: `Not enough healthy stock to replace "${saleItem.name || 'Item'}" (Available: ${liveStock}, Needed: ${reqQty})`
+                    });
+                }
+
+                const variantNeedsImei = Boolean(prod.hasImei || soldImeis.length > 0);
+                if (variantNeedsImei) {
+                    const liveImeis = (Array.isArray(variant.imeis) ? variant.imeis : [])
+                        .map(normalizeImeiObj)
+                        .filter(Boolean);
+                    const liveImeiMap = new Map(liveImeis.map((im) => [im.imei1.toLowerCase(), im]));
+                    const reqRepImeis = Array.isArray(reqItem?.replacementImeis) ? reqItem.replacementImeis : [];
+
+                    if (reqRepImeis.length !== reqQty) {
+                        return res.status(400).send({
+                            success: false,
+                            message: `Select ${reqQty} replacement IMEI(s) from healthy stock for "${saleItem.name || 'Item'}"`
+                        });
+                    }
+
+                    const usedRepKeys = new Set();
+                    for (const rawRep of reqRepImeis) {
+                        const rKey = getImeiLowerKey(rawRep);
+                        if (!rKey || !liveImeiMap.has(rKey)) {
+                            return res.status(400).send({
+                                success: false,
+                                message: `Replacement IMEI "${rawRep?.imei1 || rawRep}" is not available in healthy stock`
+                            });
+                        }
+                        if (usedRepKeys.has(rKey)) {
+                            return res.status(400).send({
+                                success: false,
+                                message: `Duplicate replacement IMEI "${liveImeiMap.get(rKey).imei1}" selected`
+                            });
+                        }
+                        usedRepKeys.add(rKey);
+                        matchedReplacementImeis.push(liveImeiMap.get(rKey));
+                    }
+                }
+            }
+
+            const unitSoldPrice = Number(saleItem.unitPrice) || round2((Number(saleItem.total) || 0) / origQty);
+            const lineGrossSold = round2(unitSoldPrice * reqQty);
+
+            validatedEntries.push({
+                itemIndex,
+                saleItem,
+                prod,
+                vIdx,
+                reqQty,
+                origQty,
+                alreadyReturnedQty,
+                alreadyReturnedImeis,
+                matchedImeis,
+                matchedReplacementImeis,
+                unitSoldPrice,
+                lineGrossSold
+            });
+        }
+
+        // Compute maximum allowed refund for the selected items (prorated against invoice discounts, excluding delivery fee)
+        const totalPayable = round2(Math.max(0, Number(sale.totalPayable) || 0));
+        const deliveryFee = round2(Math.max(0, Number(sale.deliveryFee) || 0));
+        const existingRefundAmount = round2(Math.max(0, Number(sale.refundAmount) || 0));
+        const netMerchPayable = round2(Math.max(0, totalPayable - deliveryFee));
+        const remainingInvoiceCredit = round2(Math.max(0, netMerchPayable - existingRefundAmount));
+
+        const calcInvoiceGross = saleItems.reduce((sum, it) => {
+            const q = Math.max(1, Number(it?.quantity) || 1);
+            const up = Number(it?.unitPrice) || round2((Number(it?.total) || 0) / q);
+            return sum + up * q;
+        }, 0);
+        const invoiceSubtotal = Number(sale.subtotal) > 0 ? Number(sale.subtotal) : calcInvoiceGross;
+        const selectedGrossTotal = validatedEntries.reduce((sum, e) => sum + e.lineGrossSold, 0);
+
+        const isReturningAllRemaining = saleItems.every((it, idx) => {
+            const origQ = Math.max(1, Number(it?.quantity) || 1);
+            const prevRet = Math.max(0, Number(it?.returnedQuantity) || 0);
+            const matchedEntry = validatedEntries.find((e) => e.itemIndex === idx);
+            const addQ = matchedEntry ? matchedEntry.reqQty : 0;
+            return prevRet + addQ >= origQ;
+        });
+
+        const proratedMaxForSelection = isReturningAllRemaining
+            ? remainingInvoiceCredit
+            : invoiceSubtotal > 0
+              ? round2(Math.min(remainingInvoiceCredit, (netMerchPayable * selectedGrossTotal) / invoiceSubtotal))
+              : remainingInvoiceCredit;
+
+        const maxAllowedRefund = round2(Math.max(0, Math.min(remainingInvoiceCredit, Math.max(proratedMaxForSelection, Math.min(remainingInvoiceCredit, selectedGrossTotal)))));
+
+        let returnCreditAmount = 0;
+        if (customerAction === 'refund') {
+            const rawRefund = req.body?.refundAmount;
+            const parsedRefund = Number(rawRefund);
+            if (rawRefund === undefined || rawRefund === null || rawRefund === '' || !Number.isFinite(parsedRefund)) {
+                return res.status(400).send({
+                    success: false,
+                    message: 'Enter a valid return amount'
+                });
+            }
+            returnCreditAmount = round2(parsedRefund);
+            if (returnCreditAmount < 0 || returnCreditAmount > maxAllowedRefund + 0.01) {
+                return res.status(400).send({
+                    success: false,
+                    message: `Return amount cannot exceed sold price (${maxAllowedRefund})`
+                });
+            }
+            returnCreditAmount = round2(Math.min(maxAllowedRefund, returnCreditAmount));
+        }
+
+        // Settlement breakdown: offset unpaid customer due first, then pay actual cash refund
+        // IMPORTANT: Keep sale.paidAmount untouched so historical Collection stats never shrink!
+        const currentDue = round2(Math.max(0, Number(sale.dueAmount) || 0));
+        const currentPaid = round2(Math.max(0, Number(sale.paidAmount) || 0));
+        const existingCashRefunded = round2(Math.max(0, Number(sale.cashRefunded) || 0));
+
+        const dueAdjusted = customerAction === 'refund' ? round2(Math.min(currentDue, returnCreditAmount)) : 0;
+        const maxPossibleCashBack = round2(Math.max(0, currentPaid - existingCashRefunded));
+        const cashRefund = customerAction === 'refund'
+            ? round2(Math.min(maxPossibleCashBack, Math.max(0, returnCreditAmount - dueAdjusted)))
+            : 0;
+
+        const newDueAmount = round2(Math.max(0, currentDue - dueAdjusted));
+        const newRefundAmount = round2(existingRefundAmount + returnCreditAmount);
+        const newCashRefunded = round2(existingCashRefunded + cashRefund);
+        const newPaymentStatus = newDueAmount === 0 ? 'paid' : (currentPaid > 0 ? 'partial' : 'due');
+
+        const requestedMethod = String(req.body?.refundMethod || 'Cash').trim();
+        const matchedMethod = ALLOWED_REFUND_METHODS.find((m) => m.toLowerCase() === requestedMethod.toLowerCase());
+        const resolvedRefundMethod = customerAction === 'replace'
+            ? 'Product Replacement'
+            : (cashRefund > 0 ? (matchedMethod || 'Cash') : (dueAdjusted > 0 ? 'Due Adjustment' : 'No Payout'));
+
+        const cleanReason = String(req.body?.reason || '').trim() || (customerAction === 'replace' ? 'Product replacement' : 'Customer return');
+        const now = new Date();
+        const returnDateStr = formatDhakaDateStr(now);
+        const localReturnNos = new Set();
+        const groupReturnNo = await generateUniqueSaleReturnNo(returnCollection, localReturnNos);
+
+        // Process inventory mutations per line item & prepare documents for `returns` collection
+        const updatedSaleItems = saleItems.map((it) => ({ ...it }));
+        const returnDocsToInsert = [];
+        const touchedProductIds = new Set();
+
+        // Allocate returnCreditAmount, cashRefund, and dueAdjusted proportionally across selected lines
+        let remCredit = returnCreditAmount;
+        let remCash = cashRefund;
+        let remDueAdj = dueAdjusted;
+
+        for (let i = 0; i < validatedEntries.length; i++) {
+            const entry = validatedEntries[i];
+            const isLast = i === validatedEntries.length - 1;
+            const shareRatio = selectedGrossTotal > 0 ? entry.lineGrossSold / selectedGrossTotal : 1 / validatedEntries.length;
+
+            const lineCredit = isLast ? remCredit : round2(returnCreditAmount * shareRatio);
+            const lineCash = isLast ? remCash : round2(cashRefund * shareRatio);
+            const lineDueAdj = isLast ? remDueAdj : round2(dueAdjusted * shareRatio);
+            remCredit = round2(Math.max(0, remCredit - lineCredit));
+            remCash = round2(Math.max(0, remCash - lineCash));
+            remDueAdj = round2(Math.max(0, remDueAdj - lineDueAdj));
+
+            const returnNo = i === 0
+                ? groupReturnNo
+                : await generateUniqueSaleReturnNo(returnCollection, localReturnNos);
+
+            const pidStr = entry.saleItem?.productId ? String(entry.saleItem.productId) : '';
+            const purs = pidStr ? (purchasesByProd.get(pidStr) || []) : [];
+            const origin = resolveOriginBatchAndCost(entry.saleItem, entry.prod, purs, entry.matchedImeis);
+
+            const finalSupplierId = overrideSupplierDoc
+                ? overrideSupplierDoc._id
+                : origin.supplierId;
+            const finalSupplierIdStr = finalSupplierId ? finalSupplierId.toString() : origin.supplierIdStr;
+            const finalSupplierName = overrideSupplierDoc
+                ? overrideSupplierDoc.name
+                : (String(req.body?.supplierName || '').trim() || origin.supplierName || 'Default Supplier');
+
+            const returnedItemCost = Math.round(origin.unitCostPrice * entry.reqQty);
+
+            // Step A: If customerAction === 'replace', deduct replacement unit(s) from healthy stock FIRST
+            let replacementCost = 0;
+            if (customerAction === 'replace' && entry.prod && entry.vIdx !== -1) {
+                const deductRes = deductReplacementFromVariant(
+                    entry.prod.variants[entry.vIdx],
+                    entry.reqQty,
+                    entry.matchedReplacementImeis,
+                    now
+                );
+                entry.prod.variants[entry.vIdx] = deductRes.updatedVariant;
+                replacementCost = deductRes.totalCost;
+                touchedProductIds.add(pidStr);
+            }
+
+            // Step B: If disposition === 'restocked' (neither damaged checkbox checked), restock returned unit(s) to healthy stock
+            if (disposition === 'restocked' && entry.prod && entry.vIdx !== -1) {
+                entry.prod.variants[entry.vIdx] = restockVariantInventory(
+                    entry.prod.variants[entry.vIdx],
+                    {
+                        ...entry.saleItem,
+                        baseCostPrice: origin.unitPurchasePrice,
+                        unitCostPrice: origin.unitCostPrice,
+                        supplierId: finalSupplierId,
+                        supplierName: finalSupplierName
+                    },
+                    entry.reqQty,
+                    entry.matchedImeis,
+                    returnNo,
+                    sale.invoiceNo,
+                    now
+                );
+                touchedProductIds.add(pidStr);
+            }
+
+            // Step C: Calculate recovered asset cost & daily profit delta
+            // - restocked: asset worth returnedItemCost is back in shop stock
+            // - pending_supplier_return: asset worth returnedItemCost is expected back from supplier
+            // - damaged_loss: 0 recovered!
+            const recoveredAssetCost = disposition === 'damaged_loss' ? 0 : returnedItemCost;
+            const returnProfitDelta = Math.round(-lineCredit - replacementCost + recoveredAssetCost);
+
+            const prevReplacedImeis = Array.isArray(entry.saleItem.replacementImeis)
+                ? entry.saleItem.replacementImeis
+                : [];
+            const newReturnedQty = entry.alreadyReturnedQty + entry.reqQty;
+            const itemReturnStatus = newReturnedQty >= entry.origQty ? 'fully_returned' : 'partial';
+
+            updatedSaleItems[entry.itemIndex] = {
+                ...updatedSaleItems[entry.itemIndex],
+                returnedQuantity: newReturnedQty,
+                returnedImeis: [...entry.alreadyReturnedImeis, ...entry.matchedImeis],
+                ...(entry.matchedReplacementImeis.length > 0
+                    ? { replacementImeis: [...prevReplacedImeis, ...entry.matchedReplacementImeis] }
+                    : {}),
+                lastReturnDisposition: disposition,
+                lastCustomerAction: customerAction,
+                returnStatus: itemReturnStatus
+            };
+
+            const variantBarcode =
+                entry.prod && entry.vIdx !== -1
+                    ? (entry.prod.variants[entry.vIdx]?.barcode || entry.saleItem.barcode || '')
+                    : (entry.saleItem.barcode || '');
+            const variantId =
+                entry.prod && entry.vIdx !== -1
+                    ? (entry.prod.variants[entry.vIdx]?.variantId || entry.saleItem.variantId || '')
+                    : (entry.saleItem.variantId || '');
+            const variantTitle =
+                entry.prod && entry.vIdx !== -1
+                    ? (entry.prod.variants[entry.vIdx]?.title || entry.saleItem.variantTitle || 'Standard')
+                    : (entry.saleItem.variantTitle || 'Standard');
+
+            returnDocsToInsert.push({
+                returnNo,
+                groupReturnNo,
+                newReturnEngine: true,
+                saleId: sale._id,
+                saleIdStr: sale._id.toString(),
+                invoiceNo: sale.invoiceNo || '',
+                saleItemIndex: entry.itemIndex,
+                customer: {
+                    name: sale.customer?.name || 'Walk-In Customer',
+                    phone: sale.customer?.phone || '',
+                    address: sale.customer?.address || ''
+                },
+                productId: pidStr && ObjectId.isValid(pidStr) ? new ObjectId(pidStr) : null,
+                productIdStr: pidStr,
+                productName: entry.saleItem.name || entry.prod?.name || 'Product',
+                brand: entry.saleItem.brand || entry.prod?.brand || '',
+                model: entry.saleItem.model || entry.prod?.model || '',
+                image: resolveProductImage(entry.prod, entry.saleItem),
+                variantId,
+                variantTitle,
+                barcode: variantBarcode,
+                hasImei: Boolean(entry.prod?.hasImei || entry.matchedImeis.length > 0),
+                quantity: entry.reqQty,
+                imeis: entry.matchedImeis,
+
+                customerAction,
+                unitSoldPrice: entry.unitSoldPrice,
+                soldSubtotal: entry.lineGrossSold,
+                refundAmount: lineCredit,
+                refundCreditAmount: lineCredit,
+                cashRefunded: lineCash,
+                dueAdjusted: lineDueAdj,
+                refundMethod: resolvedRefundMethod,
+                replacementImeis: entry.matchedReplacementImeis,
+                replacementCost,
+
+                unitPurchasePrice: origin.unitPurchasePrice,
+                unitCostPrice: origin.unitCostPrice,
+                returnedItemCost,
+                initialRecoveredCost: recoveredAssetCost,
+                recoveredAssetCost,
+                returnProfitDelta,
+                resolutionProfitDelta: 0,
+
+                supplierId: finalSupplierId,
+                supplierIdStr: finalSupplierIdStr,
+                supplierName: finalSupplierName,
+                purchaseId: origin.purchaseId,
+                purchaseInvoiceNo: origin.purchaseInvoiceNo,
+
+                isDamaged,
+                willReturnToSupplier,
+                disposition,
+                status: disposition, // 'restocked' | 'pending_supplier_return' | 'damaged_loss'
+                pendingQuantity: willReturnToSupplier ? entry.reqQty : 0,
+                pendingImeis: willReturnToSupplier ? entry.matchedImeis : [],
+                supplierResolution: null,
+
+                reason: cleanReason,
+                returnDate: now,
+                returnDateStr,
+                createdAt: now,
+                updatedAt: now
+            });
+        }
+
+        const isFullReturn = updatedSaleItems.every(
+            (it) => (Number(it.returnedQuantity) || 0) >= Math.max(1, Number(it.quantity) || 1)
+        );
+        const newReturnStatus = isFullReturn ? 'fully_returned' : 'partial';
+
+        // Build compact snapshots pushed onto sale.returns array for invoice details view
+        const existingSaleReturns = Array.isArray(sale.returns) ? sale.returns : [];
+        const newSaleReturnEntries = returnDocsToInsert.map((doc) => ({
+            returnNo: doc.returnNo,
+            returnId: doc.returnNo,
+            newReturnEngine: true,
+            returnDate: now,
+            date: now,
+            reason: doc.reason,
+            customerAction: doc.customerAction,
+            disposition: doc.disposition,
+            status: doc.status,
+            isDamaged: doc.isDamaged,
+            willReturnToSupplier: doc.willReturnToSupplier,
+            restock: doc.status === 'restocked',
+            refundAmount: doc.refundCreditAmount,
+            refundCreditAmount: doc.refundCreditAmount,
+            dueAdjusted: doc.dueAdjusted,
+            cashRefunded: doc.cashRefunded,
+            refundMethod: doc.refundMethod,
+            returnedItemCost: doc.returnedItemCost,
+            replacementCost: doc.replacementCost,
+            recoveredAssetCost: doc.recoveredAssetCost,
+            supplierId: doc.supplierIdStr,
+            supplierName: doc.supplierName,
+            items: [
+                {
+                    itemIndex: doc.saleItemIndex,
+                    productId: doc.productIdStr,
+                    variantId: doc.variantId,
+                    name: doc.productName,
+                    variantTitle: doc.variantTitle,
+                    barcode: doc.barcode,
+                    quantity: doc.quantity,
+                    unitPrice: doc.unitSoldPrice,
+                    imeis: doc.imeis,
+                    replacementImeis: doc.replacementImeis
+                }
+            ]
+        }));
+
+        const allSaleReturnsAfter = [...existingSaleReturns, ...newSaleReturnEntries];
+        const draftSale = {
+            ...sale,
+            items: updatedSaleItems,
+            refundAmount: newRefundAmount,
+            cashRefunded: newCashRefunded
+        };
+        const financials = computeSaleFinancialsAfterReturns(
+            draftSale,
+            allSaleReturnsAfter,
+            productMap,
+            purchasesByProd
+        );
+
+        const atomicFilter = {
+            _id: sale._id,
+            $or: [
+                { refundAmount: existingRefundAmount },
+                ...(existingRefundAmount === 0 ? [{ refundAmount: { $exists: false } }] : [])
+            ]
+        };
+
+        const updatedResult = await salesCollection.findOneAndUpdate(
+            atomicFilter,
+            {
+                $set: {
+                    items: updatedSaleItems,
+                    returnStatus: newReturnStatus,
+                    refundAmount: newRefundAmount,
+                    cashRefunded: newCashRefunded,
+                    dueAmount: newDueAmount,
+                    paymentStatus: newPaymentStatus,
+                    totalCost: financials.effectiveTotalCost,
+                    grossProfit: financials.grossProfit,
+                    returns: allSaleReturnsAfter,
+                    updatedAt: now
+                }
+            },
+            { returnDocument: 'after' }
+        );
+
+        const updatedSale = updatedResult && (updatedResult._id ? updatedResult : updatedResult.value);
+        if (!updatedSale) {
+            return res.status(409).send({
+                success: false,
+                message: 'Sale record changed concurrently. Please refresh and try again.'
+            });
+        }
+
+        // Insert into `returns` collection
+        if (returnDocsToInsert.length > 0) {
+            await returnCollection.insertMany(returnDocsToInsert);
+        }
+
+        // Persist product stock / IMEI mutations (for replacements & direct restocks)
+        if (touchedProductIds.size > 0) {
+            const bulkOps = [];
+            for (const pidStr of touchedProductIds) {
+                const prod = productMap.get(pidStr);
+                if (!prod) continue;
+                const totalStock = (prod.variants || []).reduce(
+                    (sum, v) => sum + (Number(v.quantity) || 0),
+                    0
+                );
+                bulkOps.push({
+                    updateOne: {
+                        filter: { _id: prod._id },
+                        update: {
+                            $set: {
+                                variants: prod.variants,
+                                quantity: totalStock,
+                                updatedAt: now
+                            }
+                        }
+                    }
+                });
+            }
+            if (bulkOps.length > 0) {
+                await productCollection.bulkWrite(bulkOps, { ordered: false });
+            }
+        }
+
+        res.send({
+            success: true,
+            message:
+                customerAction === 'replace'
+                    ? `Replacement processed (${groupReturnNo})`
+                    : `Return processed (${groupReturnNo})`,
+            returnRecords: returnDocsToInsert,
+            sale: updatedSale
+        });
+    } catch (err) {
+        console.error('Error processing sale return:', err);
+        res.status(500).send({
+            success: false,
+            message: err.message || 'Failed to process sale return'
+        });
+    }
+};
+
+/**
+ * GET /returns
+ * Lists return records from `returns` collection with filtering, pagination, and KPI stats.
+ */
+const getReturns = async (req, res) => {
+    const { returnCollection } = getCollections();
+
+    try {
+        const {
+            search,
+            status,
+            customerAction,
+            supplierId,
+            productId,
+            startDate,
+            endDate,
+            page,
+            limit,
+            sortBy = 'createdAt',
+            sortOrder = 'desc'
+        } = req.query;
+
+        const andConditions = [];
+
+        if (status && status !== 'all') {
+            if (status === 'damaged') {
+                andConditions.push({ isDamaged: true });
+            } else {
+                andConditions.push({ status: String(status).trim() });
+            }
+        }
+
+        if (customerAction && customerAction !== 'all') {
+            andConditions.push({ customerAction: String(customerAction).trim().toLowerCase() });
+        }
+
+        if (supplierId && supplierId !== 'all') {
+            const supStr = String(supplierId).trim();
+            const supOr = [{ supplierIdStr: supStr }];
+            if (ObjectId.isValid(supStr)) {
+                supOr.push({ supplierId: new ObjectId(supStr) });
+            }
+            andConditions.push({ $or: supOr });
+        }
+
+        if (productId && productId !== 'all') {
+            const prodStr = String(productId).trim();
+            const prodOr = [{ productIdStr: prodStr }];
+            if (ObjectId.isValid(prodStr)) {
+                prodOr.push({ productId: new ObjectId(prodStr) });
+            }
+            andConditions.push({ $or: prodOr });
+        }
+
+        if (startDate || endDate) {
+            const sStr = startDate ? String(startDate).slice(0, 10) : '0000-01-01';
+            const eStr = endDate ? String(endDate).slice(0, 10) : '9999-12-31';
+            andConditions.push({
+                returnDateStr: { $gte: sStr, $lte: eStr }
+            });
+        }
+
+        if (search && String(search).trim()) {
+            const clean = String(search).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const regex = new RegExp(clean, 'i');
+            andConditions.push({
+                $or: [
+                    { returnNo: regex },
+                    { invoiceNo: regex },
+                    { productName: regex },
+                    { variantTitle: regex },
+                    { barcode: regex },
+                    { supplierName: regex },
+                    { 'customer.name': regex },
+                    { 'customer.phone': regex },
+                    { 'imeis.imei1': regex },
+                    { 'imeis.imei2': regex },
+                    { 'replacementImeis.imei1': regex },
+                    { reason: regex }
+                ]
+            });
+        }
+
+        const matchStage = andConditions.length > 0 ? { $and: andConditions } : {};
+        const pageNum = Math.max(1, parseInt(page, 10) || 1);
+        const limitNum = Math.max(1, Math.min(200, parseInt(limit, 10) || 15));
+        const skipNum = (pageNum - 1) * limitNum;
+        const allowedSorts = ['createdAt', 'returnDate', 'refundCreditAmount', 'cashRefunded', 'quantity'];
+        const sortField = allowedSorts.includes(sortBy) ? sortBy : 'createdAt';
+        const sortDir = sortOrder === 'asc' ? 1 : -1;
+
+        const statsGroup = {
+            $group: {
+                _id: null,
+                totalRecords: { $sum: 1 },
+                totalUnits: { $sum: { $ifNull: ['$quantity', 0] } },
+                totalCashRefunded: { $sum: { $ifNull: ['$cashRefunded', 0] } },
+                totalReturnCredit: { $sum: { $ifNull: ['$refundCreditAmount', 0] } },
+                totalDueAdjusted: { $sum: { $ifNull: ['$dueAdjusted', 0] } },
+                pendingSupplierRecords: {
+                    $sum: { $cond: [{ $eq: ['$status', 'pending_supplier_return'] }, 1, 0] }
+                },
+                pendingSupplierUnits: {
+                    $sum: {
+                        $cond: [
+                            { $eq: ['$status', 'pending_supplier_return'] },
+                            { $ifNull: ['$pendingQuantity', '$quantity'] },
+                            0
+                        ]
+                    }
+                },
+                pendingSupplierCostValue: {
+                    $sum: {
+                        $cond: [
+                            { $eq: ['$status', 'pending_supplier_return'] },
+                            {
+                                $multiply: [
+                                    { $ifNull: ['$unitPurchasePrice', '$unitCostPrice', 0] },
+                                    { $ifNull: ['$pendingQuantity', '$quantity'] }
+                                ]
+                            },
+                            0
+                        ]
+                    }
+                },
+                damagedLossUnits: {
+                    $sum: { $cond: [{ $eq: ['$status', 'damaged_loss'] }, { $ifNull: ['$quantity', 0] }, 0] }
+                },
+                damagedLossCostValue: {
+                    $sum: { $cond: [{ $eq: ['$status', 'damaged_loss'] }, { $ifNull: ['$returnedItemCost', 0] }, 0] }
+                },
+                restockedUnits: {
+                    $sum: { $cond: [{ $eq: ['$status', 'restocked'] }, { $ifNull: ['$quantity', 0] }, 0] }
+                },
+                settledSupplierUnits: {
+                    $sum: { $cond: [{ $eq: ['$status', 'settled_with_supplier'] }, { $ifNull: ['$quantity', 0] }, 0] }
+                },
+                replacedToCustomerUnits: {
+                    $sum: { $cond: [{ $eq: ['$customerAction', 'replace'] }, { $ifNull: ['$quantity', 0] }, 0] }
+                }
+            }
+        };
+
+        const [facetRes, overallRes] = await Promise.all([
+            returnCollection
+                .aggregate([
+                    { $match: matchStage },
+                    {
+                        $facet: {
+                            summary: [statsGroup],
+                            items: [
+                                { $sort: { [sortField]: sortDir, _id: -1 } },
+                                { $skip: skipNum },
+                                { $limit: limitNum }
+                            ]
+                        }
+                    }
+                ])
+                .toArray(),
+            returnCollection.aggregate([statsGroup]).toArray()
+        ]);
+
+        const emptySummary = {
+            totalRecords: 0,
+            totalUnits: 0,
+            totalCashRefunded: 0,
+            totalReturnCredit: 0,
+            totalDueAdjusted: 0,
+            pendingSupplierRecords: 0,
+            pendingSupplierUnits: 0,
+            pendingSupplierCostValue: 0,
+            damagedLossUnits: 0,
+            damagedLossCostValue: 0,
+            restockedUnits: 0,
+            settledSupplierUnits: 0,
+            replacedToCustomerUnits: 0
+        };
+
+        const filteredStats = facetRes?.[0]?.summary?.[0] || emptySummary;
+        const overallStats = overallRes?.[0] || emptySummary;
+        const returns = facetRes?.[0]?.items || [];
+        const totalCount = filteredStats.totalRecords;
+        const totalPages = Math.ceil(totalCount / limitNum) || 1;
+
+        res.send({
+            success: true,
+            returns,
+            filteredStats,
+            overallStats,
+            pagination: {
+                totalCount,
+                totalPages,
+                currentPage: pageNum,
+                limit: limitNum,
+                hasNextPage: pageNum < totalPages,
+                hasPrevPage: pageNum > 1
+            }
+        });
+    } catch (err) {
+        console.error('Error fetching returns:', err);
+        res.status(500).send({ success: false, message: 'Failed to fetch return records' });
+    }
+};
+
+/**
+ * GET /returns/pending-by-product?productId=...&supplierId=...
+ * Used by New Purchase page (and Product / Supplier views) to highlight variant rows in Amber
+ * and prefill previous purchase price when there are pending damaged items for that supplier + product.
+ */
+const getPendingReturnsByProduct = async (req, res) => {
+    const { returnCollection, productCollection } = getCollections();
+
+    try {
+        const productId = String(req.query.productId || '').trim();
+        const supplierId = String(req.query.supplierId || '').trim();
+
+        if (!productId) {
+            return res.status(400).send({ success: false, message: 'productId is required' });
+        }
+
+        const andConds = [
+            { status: 'pending_supplier_return' },
+            {
+                $or: [
+                    { productIdStr: productId },
+                    ...(ObjectId.isValid(productId) ? [{ productId: new ObjectId(productId) }] : [])
+                ]
+            }
+        ];
+
+        if (supplierId && supplierId !== 'all') {
+            andConds.push({
+                $or: [
+                    { supplierIdStr: supplierId },
+                    ...(ObjectId.isValid(supplierId) ? [{ supplierId: new ObjectId(supplierId) }] : [])
+                ]
+            });
+        }
+
+        const [records, product] = await Promise.all([
+            returnCollection
+                .find({ $and: andConds })
+                .sort({ createdAt: -1 })
+                .toArray(),
+            ObjectId.isValid(productId)
+                ? productCollection.findOne({ _id: new ObjectId(productId) }, { projection: { variants: 1, productType: 1 } })
+                : Promise.resolve(null)
+        ]);
+
+        // Group by variant combination key / variantTitle / barcode
+        const variantMap = new Map();
+        const prodVariants = Array.isArray(product?.variants) ? product.variants : [];
+
+        for (const rec of records) {
+            const matchedVar = prodVariants.find((v) => {
+                if (rec.variantId && v.variantId && String(rec.variantId) === String(v.variantId)) return true;
+                if (rec.barcode && v.barcode && String(rec.barcode).toLowerCase() === String(v.barcode).toLowerCase()) return true;
+                return String(rec.variantTitle || '').trim().toLowerCase() === String(v.title || '').trim().toLowerCase();
+            });
+
+            const comboKey = Array.isArray(matchedVar?.combination) && matchedVar.combination.length > 0
+                ? matchedVar.combination.join(',')
+                : (rec.variantTitle || 'Standard');
+
+            const existing = variantMap.get(comboKey) || {
+                comboKey,
+                variantId: matchedVar?.variantId || rec.variantId || '',
+                variantTitle: matchedVar?.title || rec.variantTitle || 'Standard',
+                barcode: matchedVar?.barcode || rec.barcode || '',
+                retailPrice: Number(matchedVar?.retailPrice) || 0,
+                mrp: Number(matchedVar?.mrp) || 0,
+                prevPurchasePrice: Number(rec.unitPurchasePrice || rec.unitCostPrice) || 0,
+                pendingQty: 0,
+                pendingImeis: [],
+                records: []
+            };
+
+            const pQty = Math.max(1, Number(rec.pendingQuantity ?? rec.quantity) || 1);
+            existing.pendingQty += pQty;
+            if (!existing.prevPurchasePrice && (rec.unitPurchasePrice || rec.unitCostPrice)) {
+                existing.prevPurchasePrice = Number(rec.unitPurchasePrice || rec.unitCostPrice) || 0;
+            }
+            if (Array.isArray(rec.pendingImeis) && rec.pendingImeis.length > 0) {
+                existing.pendingImeis.push(...rec.pendingImeis);
+            } else if (Array.isArray(rec.imeis) && rec.imeis.length > 0) {
+                existing.pendingImeis.push(...rec.imeis);
+            }
+            existing.records.push(rec);
+            variantMap.set(comboKey, existing);
+        }
+
+        res.send({
+            success: true,
+            totalPendingUnits: records.reduce((s, r) => s + Math.max(1, Number(r.pendingQuantity ?? r.quantity) || 1), 0),
+            variants: Array.from(variantMap.values()),
+            records
+        });
+    } catch (err) {
+        console.error('Error fetching pending supplier returns by product:', err);
+        res.status(500).send({ success: false, message: 'Failed to load pending supplier returns' });
+    }
+};
+
+/**
+ * POST /returns/:id/supplier-settle
+ * Settles a `pending_supplier_return` record with the supplier:
+ * - resolutionType: 'replace' | 'refund' | 'refused'
+ */
+const settleSupplierReturn = async (req, res) => {
+    const {
+        returnCollection,
+        productCollection,
+        purchaseCollection,
+        salesCollection
+    } = getCollections();
+
+    try {
+        const id = String(req.params.id || '').trim();
+        if (!id) {
+            return res.status(400).send({ success: false, message: 'Return ID is required' });
+        }
+
+        const query = ObjectId.isValid(id)
+            ? { $or: [{ _id: new ObjectId(id) }, { returnNo: id }] }
+            : { returnNo: id };
+
+        const returnDoc = await returnCollection.findOne(query);
+        if (!returnDoc) {
+            return res.status(404).send({ success: false, message: 'Return record not found' });
+        }
+
+        if (returnDoc.status !== 'pending_supplier_return') {
+            return res.status(400).send({
+                success: false,
+                message: `This return (${returnDoc.returnNo}) is already "${returnDoc.status}" and cannot be settled again`
+            });
+        }
+
+        const resolutionType = String(req.body?.resolutionType || 'replace').trim().toLowerCase();
+        if (!['replace', 'refund', 'refused'].includes(resolutionType)) {
+            return res.status(400).send({
+                success: false,
+                message: 'Invalid resolutionType. Use "replace", "refund", or "refused".'
+            });
+        }
+
+        const pendingQty = Math.max(1, Number(returnDoc.pendingQuantity ?? returnDoc.quantity) || 1);
+        const reason = String(req.body?.reason || '').trim() ||
+            (resolutionType === 'replace'
+                ? 'Replaced by supplier'
+                : resolutionType === 'refund'
+                  ? 'Refunded / credited by supplier'
+                  : 'Warranty refused by supplier');
+
+        const now = new Date();
+        const resolvedDateStr = formatDhakaDateStr(now);
+        const expectedCost = Math.round(Number(returnDoc.returnedItemCost) || (Number(returnDoc.unitCostPrice || returnDoc.unitPurchasePrice || 0) * pendingQty));
+
+        let newStatus = 'settled_with_supplier';
+        let newRecoveredAssetCost = expectedCost;
+        let resolutionProfitDelta = 0;
+        let normalizedNewImeis = [];
+        let supplierRefundAmount = 0;
+        let dueReduced = 0;
+        let cashReceived = 0;
+        let resolvedMethod = 'Replacement';
+
+        // 1. Resolution: SUPPLIER REPLACED PRODUCT -> restock healthy unit(s) (with new IMEIs if IMEI-tracked)
+        if (resolutionType === 'replace') {
+            if (!returnDoc.productIdStr || !ObjectId.isValid(returnDoc.productIdStr)) {
+                return res.status(400).send({
+                    success: false,
+                    message: 'Linked catalog product ID is invalid; cannot restock replacement'
+                });
+            }
+
+            const product = await productCollection.findOne({ _id: new ObjectId(returnDoc.productIdStr) });
+            if (!product || !Array.isArray(product.variants) || product.variants.length === 0) {
+                return res.status(404).send({
+                    success: false,
+                    message: 'Catalog product not found to receive replacement stock'
+                });
+            }
+
+            const vIdx = findMatchingVariantIndex(product.variants, returnDoc);
+            if (vIdx === -1) {
+                return res.status(400).send({
+                    success: false,
+                    message: `Matching variant "${returnDoc.variantTitle}" not found on product`
+                });
+            }
+
+            const needsImei = Boolean(product.hasImei || returnDoc.hasImei);
+            if (needsImei) {
+                const rawImeis = Array.isArray(req.body?.replacementImeis) ? req.body.replacementImeis : [];
+                normalizedNewImeis = rawImeis.map(normalizeImeiObj).filter(Boolean);
+
+                if (normalizedNewImeis.length !== pendingQty) {
+                    return res.status(400).send({
+                        success: false,
+                        message: `Please enter ${pendingQty} new replacement IMEI(s) received from supplier`
+                    });
+                }
+
+                const localSeen = new Set();
+                for (const im of normalizedNewImeis) {
+                    const k1 = im.imei1.toLowerCase();
+                    const k2 = im.imei2 ? im.imei2.toLowerCase() : '';
+                    if (k2 && k1 === k2) {
+                        return res.status(400).send({
+                            success: false,
+                            message: `IMEI 1 and IMEI 2 cannot be identical (${im.imei1})`
+                        });
+                    }
+                    if (localSeen.has(k1) || (k2 && localSeen.has(k2))) {
+                        return res.status(400).send({
+                            success: false,
+                            message: `Duplicate replacement IMEI entered (${im.imei1})`
+                        });
+                    }
+                    localSeen.add(k1);
+                    if (k2) localSeen.add(k2);
+
+                    // Ensure replacement IMEI isn't already active in catalog
+                    const activeConflict = await productCollection.findOne(
+                        {
+                            $or: [
+                                { 'variants.imeis.imei1': new RegExp(`^${im.imei1.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') },
+                                { 'variants.imeis.imei2': new RegExp(`^${im.imei1.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }
+                            ]
+                        },
+                        { projection: { name: 1 } }
+                    );
+                    if (activeConflict) {
+                        return res.status(400).send({
+                            success: false,
+                            message: `IMEI "${im.imei1}" is already in active stock under "${activeConflict.name}"`
+                        });
+                    }
+                }
+            }
+
+            product.variants[vIdx] = restockVariantInventory(
+                product.variants[vIdx],
+                {
+                    baseCostPrice: returnDoc.unitPurchasePrice || returnDoc.unitCostPrice,
+                    unitCostPrice: returnDoc.unitCostPrice || returnDoc.unitPurchasePrice,
+                    supplierId: returnDoc.supplierId,
+                    supplierName: returnDoc.supplierName || 'Supplier Replacement'
+                },
+                pendingQty,
+                normalizedNewImeis,
+                returnDoc.returnNo,
+                returnDoc.purchaseInvoiceNo || 'SUP-REPLACE',
+                now
+            );
+
+            const nextTotalStock = product.variants.reduce(
+                (sum, v) => sum + (Number(v.quantity) || 0),
+                0
+            );
+
+            await productCollection.updateOne(
+                { _id: product._id },
+                {
+                    $set: {
+                        variants: product.variants,
+                        quantity: nextTotalStock,
+                        updatedAt: now
+                    }
+                }
+            );
+
+            newRecoveredAssetCost = expectedCost;
+            resolutionProfitDelta = 0;
+        } else if (resolutionType === 'refund') {
+            // 2. Resolution: SUPPLIER REFUNDED / CREDITED MONEY
+            const rawAmt = req.body?.refundAmount;
+            const parsedAmt = rawAmt === undefined || rawAmt === '' ? expectedCost : Number(rawAmt);
+            if (!Number.isFinite(parsedAmt) || parsedAmt < 0) {
+                return res.status(400).send({
+                    success: false,
+                    message: 'Enter a valid supplier refund/credit amount'
+                });
+            }
+            supplierRefundAmount = round2(parsedAmt);
+            const reqMethod = String(req.body?.settlementMethod || 'Cash').trim();
+            resolvedMethod = ALLOWED_SUPPLIER_METHODS.find((m) => m.toLowerCase() === reqMethod.toLowerCase()) || 'Cash';
+
+            // If linked purchase has unpaid due and method is Supplier Credit (or due exists), adjust purchase due safely
+            if (returnDoc.purchaseId && ObjectId.isValid(returnDoc.purchaseId)) {
+                const purchase = await purchaseCollection.findOne({ _id: new ObjectId(returnDoc.purchaseId) });
+                if (purchase) {
+                    const purDue = round2(Math.max(0, Number(purchase.dueAmount) || 0));
+                    if (purDue > 0 && resolvedMethod === 'Supplier Credit') {
+                        dueReduced = round2(Math.min(purDue, supplierRefundAmount));
+                        const nextPurDue = round2(Math.max(0, purDue - dueReduced));
+                        const purPaid = round2(Math.max(0, Number(purchase.paidAmount) || 0));
+                        const nextPurStatus = nextPurDue === 0 ? 'paid' : (purPaid > 0 ? 'partial' : 'due');
+                        await purchaseCollection.updateOne(
+                            { _id: purchase._id },
+                            {
+                                $set: {
+                                    dueAmount: nextPurDue,
+                                    paymentStatus: nextPurStatus,
+                                    updatedAt: now
+                                }
+                            }
+                        );
+                    }
+                }
+            }
+            cashReceived = round2(Math.max(0, supplierRefundAmount - dueReduced));
+            newRecoveredAssetCost = Math.round(supplierRefundAmount);
+            resolutionProfitDelta = Math.round(supplierRefundAmount - expectedCost);
+        } else if (resolutionType === 'refused') {
+            // 3. Resolution: SUPPLIER REFUSED WARRANTY -> Convert to Damaged Loss!
+            newStatus = 'damaged_loss';
+            resolvedMethod = 'Refused (Loss)';
+            newRecoveredAssetCost = 0;
+            resolutionProfitDelta = -expectedCost;
+        }
+
+        const supplierResolution = {
+            resolutionType,
+            resolvedAt: now,
+            resolvedDateStr,
+            reason,
+            refundAmount: supplierRefundAmount,
+            settlementMethod: resolvedMethod,
+            dueReduced,
+            cashReceived,
+            replacementImeis: normalizedNewImeis
+        };
+
+        const updatedReturnRes = await returnCollection.findOneAndUpdate(
+            { _id: returnDoc._id, status: 'pending_supplier_return' },
+            {
+                $set: {
+                    status: newStatus,
+                    willReturnToSupplier: resolutionType !== 'refused',
+                    pendingQuantity: 0,
+                    pendingImeis: [],
+                    recoveredAssetCost: newRecoveredAssetCost,
+                    resolutionProfitDelta,
+                    supplierResolution,
+                    updatedAt: now
+                }
+            },
+            { returnDocument: 'after' }
+        );
+
+        const updatedReturnDoc = updatedReturnRes && (updatedReturnRes._id ? updatedReturnRes : updatedReturnRes.value);
+        if (!updatedReturnDoc) {
+            return res.status(409).send({
+                success: false,
+                message: 'Return status changed concurrently. Please refresh.'
+            });
+        }
+
+        // Sync linked sale's returns entry & recalculate sale's lifetime grossProfit if cost recovery changed
+        if (returnDoc.saleId && ObjectId.isValid(returnDoc.saleId)) {
+            const sale = await salesCollection.findOne({ _id: new ObjectId(returnDoc.saleId) });
+            if (sale) {
+                const nextSaleReturns = (Array.isArray(sale.returns) ? sale.returns : []).map((sr) => {
+                    if ((sr.returnNo || sr.returnId) === returnDoc.returnNo) {
+                        return {
+                            ...sr,
+                            status: newStatus,
+                            recoveredAssetCost: newRecoveredAssetCost,
+                            supplierResolution
+                        };
+                    }
+                    return sr;
+                });
+
+                const prodIdObjs = [
+                    ...new Set(
+                        (sale.items || [])
+                            .map((it) => it?.productId)
+                            .filter((pid) => pid && ObjectId.isValid(pid))
+                            .map((pid) => String(pid))
+                    )
+                ].map((pid) => new ObjectId(pid));
+
+                const prods = prodIdObjs.length > 0
+                    ? await productCollection.find({ _id: { $in: prodIdObjs } }).toArray()
+                    : [];
+                const prodMap = new Map(prods.map((p) => [p._id.toString(), p]));
+
+                const financials = computeSaleFinancialsAfterReturns(
+                    sale,
+                    nextSaleReturns,
+                    prodMap,
+                    new Map()
+                );
+
+                await salesCollection.updateOne(
+                    { _id: sale._id },
+                    {
+                        $set: {
+                            returns: nextSaleReturns,
+                            totalCost: financials.effectiveTotalCost,
+                            grossProfit: financials.grossProfit,
+                            updatedAt: now
+                        }
+                    }
+                );
+            }
+        }
+
+        res.send({
+            success: true,
+            message:
+                resolutionType === 'replace'
+                    ? `Replacement received from supplier & added to stock (${returnDoc.returnNo})`
+                    : resolutionType === 'refund'
+                      ? `Supplier refund/credit settled (${returnDoc.returnNo})`
+                      : `Marked as refused by supplier / damaged loss (${returnDoc.returnNo})`,
+            returnRecord: updatedReturnDoc
+        });
+    } catch (err) {
+        console.error('Error settling supplier return:', err);
+        res.status(500).send({
+            success: false,
+            message: err.message || 'Failed to settle supplier return'
+        });
+    }
+};
+
+const deleteReturn = async (req, res) => {
+    const {
+        returnCollection,
+        productCollection,
+        salesCollection
+    } = getCollections();
+
+    try {
+        const id = String(req.params.id || '').trim();
+        if (!id) {
+            return res.status(400).send({ success: false, message: 'Return ID is required' });
+        }
+
+        const query = ObjectId.isValid(id)
+            ? { $or: [{ _id: new ObjectId(id) }, { returnNo: id }] }
+            : { returnNo: id };
+
+        const returnDoc = await returnCollection.findOne(query);
+        if (!returnDoc) {
+            return res.status(404).send({ success: false, message: 'Return record not found' });
+        }
+
+        if (returnDoc.status === 'settled_with_supplier') {
+            return res.status(400).send({
+                success: false,
+                message: `Cannot delete return ${returnDoc.returnNo}: already settled with supplier.`
+            });
+        }
+
+        const wasRestocked = returnDoc.disposition === 'restocked' || returnDoc.status === 'restocked';
+        const wasReplacement = returnDoc.customerAction === 'replace';
+        const qty = Math.max(1, Number(returnDoc.quantity) || 1);
+        const now = new Date();
+
+        // Pre-load and validate product inventory before deleting the return doc
+        let product = null;
+        let vIdx = -1;
+        if ((wasRestocked || wasReplacement) && returnDoc.productIdStr && ObjectId.isValid(returnDoc.productIdStr)) {
+            product = await productCollection.findOne({ _id: new ObjectId(returnDoc.productIdStr) });
+            if (product && Array.isArray(product.variants)) {
+                vIdx = findMatchingVariantIndex(product.variants, returnDoc);
+            }
+        }
+
+        if (wasRestocked && product && vIdx !== -1) {
+            const variant = product.variants[vIdx];
+            const liveQty = Math.max(0, Number(variant.quantity) || 0);
+            if (liveQty < qty) {
+                return res.status(400).send({
+                    success: false,
+                    message: `Cannot undo return ${returnDoc.returnNo}: restocked unit(s) appear to have already been sold or removed from stock (Available: ${liveQty}, Needed: ${qty}).`
+                });
+            }
+
+            const returnedImeis = Array.isArray(returnDoc.imeis) ? returnDoc.imeis : [];
+            if (returnedImeis.length > 0) {
+                const liveImeiKeys = new Set(
+                    (Array.isArray(variant.imeis) ? variant.imeis : [])
+                        .map(getImeiLowerKey)
+                        .filter(Boolean)
+                );
+                for (const im of returnedImeis) {
+                    const key = getImeiLowerKey(im);
+                    if (key && !liveImeiKeys.has(key)) {
+                        const label = typeof im === 'object' ? (im.imei1 || im.imei || key) : String(im);
+                        return res.status(400).send({
+                            success: false,
+                            message: `Cannot undo return ${returnDoc.returnNo}: restocked IMEI "${label}" is no longer in stock (may have been resold).`
+                        });
+                    }
+                }
+            }
+        }
+
+        // Atomically claim/delete return record first to prevent concurrent double-reversal
+        const deleteRes = await returnCollection.findOneAndDelete({
+            _id: returnDoc._id,
+            status: { $ne: 'settled_with_supplier' }
+        });
+        const deletedDoc = deleteRes && (deleteRes._id ? deleteRes : deleteRes.value);
+        if (!deletedDoc) {
+            return res.status(409).send({
+                success: false,
+                message: 'Return record already deleted or changed concurrently. Please refresh.'
+            });
+        }
+
+        // Reverse product inventory mutations
+        if ((wasRestocked || wasReplacement) && product && vIdx !== -1) {
+            let nextVariant = { ...product.variants[vIdx] };
+
+            if (wasRestocked) {
+                // Move any overflow batch created by this return to the front so it is emptied first
+                const batches = Array.isArray(nextVariant.batches) ? [...nextVariant.batches] : [];
+                const retNoPrefix = String(returnDoc.returnNo || '').trim().toLowerCase();
+                if (retNoPrefix && batches.length > 1) {
+                    const overflowIdx = batches.findIndex((b) =>
+                        String(b.invoiceNo || '').trim().toLowerCase().startsWith(retNoPrefix)
+                    );
+                    if (overflowIdx > 0) {
+                        const [overflowBatch] = batches.splice(overflowIdx, 1);
+                        batches.unshift(overflowBatch);
+                        nextVariant = { ...nextVariant, batches };
+                    }
+                }
+
+                const deductRes = deductReplacementFromVariant(
+                    nextVariant,
+                    qty,
+                    returnDoc.imeis,
+                    now
+                );
+                nextVariant = deductRes.updatedVariant;
+            }
+
+            if (wasReplacement) {
+                nextVariant = restockVariantInventory(
+                    nextVariant,
+                    {
+                        baseCostPrice: returnDoc.unitPurchasePrice,
+                        unitCostPrice: returnDoc.unitCostPrice,
+                        supplierId: returnDoc.supplierId,
+                        supplierName: returnDoc.supplierName
+                    },
+                    qty,
+                    returnDoc.replacementImeis,
+                    `UNDO-${returnDoc.returnNo}`,
+                    returnDoc.invoiceNo,
+                    now
+                );
+            }
+
+            const nextVariants = [...product.variants];
+            nextVariants[vIdx] = nextVariant;
+            const nextTotalStock = nextVariants.reduce((sum, v) => sum + (Number(v.quantity) || 0), 0);
+
+            await productCollection.updateOne(
+                { _id: product._id },
+                {
+                    $set: {
+                        variants: nextVariants,
+                        quantity: nextTotalStock,
+                        updatedAt: now
+                    }
+                }
+            );
+        }
+
+        // Reverse linked sale invoice fields & recompute profit
+        if (returnDoc.saleId && ObjectId.isValid(returnDoc.saleId)) {
+            const sale = await salesCollection.findOne({ _id: new ObjectId(returnDoc.saleId) });
+            if (sale) {
+                const nextSaleReturns = (Array.isArray(sale.returns) ? sale.returns : []).filter(
+                    (sr) => (sr.returnNo || sr.returnId) !== returnDoc.returnNo
+                );
+
+                const saleItems = Array.isArray(sale.items) ? sale.items.map((it) => ({ ...it })) : [];
+                let targetIdx = Number.isInteger(returnDoc.saleItemIndex) ? returnDoc.saleItemIndex : -1;
+                if (targetIdx < 0 || targetIdx >= saleItems.length) {
+                    targetIdx = saleItems.findIndex((it) => {
+                        const sameProd = returnDoc.productIdStr && String(it?.productId || '') === returnDoc.productIdStr;
+                        if (!sameProd) return false;
+                        if (returnDoc.variantId && it?.variantId) return String(it.variantId) === String(returnDoc.variantId);
+                        if (returnDoc.barcode && it?.barcode) return String(it.barcode).toLowerCase() === String(returnDoc.barcode).toLowerCase();
+                        return String(it?.variantTitle || '').toLowerCase() === String(returnDoc.variantTitle || '').toLowerCase();
+                    });
+                }
+
+                if (targetIdx !== -1 && saleItems[targetIdx]) {
+                    const targetItem = saleItems[targetIdx];
+                    const nextRetQty = Math.max(0, (Number(targetItem.returnedQuantity) || 0) - qty);
+                    const origQty = Math.max(1, Number(targetItem.quantity) || 1);
+
+                    const removedRetKeys = new Set(
+                        (Array.isArray(returnDoc.imeis) ? returnDoc.imeis : [])
+                            .map(getImeiLowerKey)
+                            .filter(Boolean)
+                    );
+                    const nextReturnedImeis = removedRetKeys.size > 0
+                        ? (Array.isArray(targetItem.returnedImeis) ? targetItem.returnedImeis : []).filter(
+                              (im) => !removedRetKeys.has(getImeiLowerKey(im))
+                          )
+                        : (Array.isArray(targetItem.returnedImeis) ? targetItem.returnedImeis : []);
+
+                    const updatedItem = {
+                        ...targetItem,
+                        returnedQuantity: nextRetQty,
+                        returnedImeis: nextReturnedImeis,
+                        returnStatus:
+                            nextRetQty <= 0
+                                ? 'none'
+                                : nextRetQty >= origQty
+                                  ? 'fully_returned'
+                                  : 'partial'
+                    };
+
+                    if (Array.isArray(returnDoc.replacementImeis) && returnDoc.replacementImeis.length > 0) {
+                        const removedRepKeys = new Set(
+                            returnDoc.replacementImeis.map(getImeiLowerKey).filter(Boolean)
+                        );
+                        updatedItem.replacementImeis = (
+                            Array.isArray(targetItem.replacementImeis) ? targetItem.replacementImeis : []
+                        ).filter((im) => !removedRepKeys.has(getImeiLowerKey(im)));
+                    }
+
+                    saleItems[targetIdx] = updatedItem;
+                }
+
+                const creditToReverse = Number(returnDoc.refundCreditAmount ?? returnDoc.refundAmount) || 0;
+                const cashToReverse = Number(returnDoc.cashRefunded) || 0;
+                const dueToRestore = Number(returnDoc.dueAdjusted) || 0;
+
+                const newRefundAmount = round2(Math.max(0, (Number(sale.refundAmount) || 0) - creditToReverse));
+                const newCashRefunded = round2(Math.max(0, (Number(sale.cashRefunded) || 0) - cashToReverse));
+                const newDueAmount = round2(Math.max(0, (Number(sale.dueAmount) || 0) + dueToRestore));
+                const paidAmount = round2(Math.max(0, Number(sale.paidAmount) || 0));
+                const newPaymentStatus = newDueAmount === 0 ? 'paid' : (paidAmount > 0 ? 'partial' : 'due');
+
+                const allZeroReturned = saleItems.every((it) => (Number(it.returnedQuantity) || 0) <= 0);
+                const allFullyReturned = saleItems.length > 0 && saleItems.every(
+                    (it) => (Number(it.returnedQuantity) || 0) >= Math.max(1, Number(it.quantity) || 1)
+                );
+                const newReturnStatus =
+                    allZeroReturned && nextSaleReturns.length === 0
+                        ? 'none'
+                        : allFullyReturned
+                          ? 'fully_returned'
+                          : 'partial';
+
+                const prodIdObjs = [
+                    ...new Set(
+                        saleItems
+                            .map((it) => it?.productId)
+                            .filter((pid) => pid && ObjectId.isValid(pid))
+                            .map((pid) => String(pid))
+                    )
+                ].map((pid) => new ObjectId(pid));
+
+                const prods = prodIdObjs.length > 0
+                    ? await productCollection.find({ _id: { $in: prodIdObjs } }).toArray()
+                    : [];
+                const prodMap = new Map(prods.map((p) => [p._id.toString(), p]));
+
+                const draftSale = {
+                    ...sale,
+                    items: saleItems,
+                    refundAmount: newRefundAmount,
+                    cashRefunded: newCashRefunded,
+                    dueAmount: newDueAmount
+                };
+                const financials = computeSaleFinancialsAfterReturns(
+                    draftSale,
+                    nextSaleReturns,
+                    prodMap,
+                    new Map()
+                );
+
+                await salesCollection.updateOne(
+                    { _id: sale._id },
+                    {
+                        $set: {
+                            items: saleItems,
+                            returns: nextSaleReturns,
+                            returnStatus: newReturnStatus,
+                            refundAmount: newRefundAmount,
+                            cashRefunded: newCashRefunded,
+                            dueAmount: newDueAmount,
+                            paymentStatus: newPaymentStatus,
+                            totalCost: financials.effectiveTotalCost,
+                            grossProfit: financials.grossProfit,
+                            updatedAt: now
+                        }
+                    }
+                );
+            }
+        }
+
+        res.send({
+            success: true,
+            message: `Return ${returnDoc.returnNo} deleted and reversed successfully`,
+            deletedReturnNo: returnDoc.returnNo
+        });
+    } catch (err) {
+        console.error('Error deleting return:', err);
+        res.status(500).send({
+            success: false,
+            message: err.message || 'Failed to delete return'
+        });
+    }
+};
+
+module.exports = {
+    getSaleReturnContext,
+    processSaleReturn,
+    getReturns,
+    getPendingReturnsByProduct,
+    settleSupplierReturn,
+    deleteReturn,
+    computeSaleFinancialsAfterReturns,
+    resolveOriginBatchAndCost
+};

@@ -14,6 +14,36 @@ function generatePaymentId() {
     return `PAY-${code}`;
 }
 
+function generateSaleReturnNo() {
+    const chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    let code = '';
+    for (let i = 0; i < 5; i++) {
+        code += chars[crypto.randomInt(0, chars.length)];
+    }
+    return `SRET-${code}`;
+}
+
+function normalizeImeiObj(im) {
+    if (typeof im === 'string') {
+        const imei1 = im.trim();
+        return imei1 ? { imei1, imei2: '' } : null;
+    }
+    if (im && typeof im === 'object') {
+        const imei1 = String(im.imei1 || im.imei || '').trim();
+        const imei2 = String(im.imei2 || '').trim();
+        return imei1 ? { imei1, imei2 } : null;
+    }
+    return null;
+}
+
+function getImeiLowerKey(im) {
+    if (typeof im === 'string') return im.trim().toLowerCase();
+    if (im && typeof im === 'object') {
+        return String(im.imei1 || im.imei || '').trim().toLowerCase();
+    }
+    return '';
+}
+
 async function enrichSalesWithProfit(salesList, productCollection, purchaseCollection) {
     const list = Array.isArray(salesList) ? salesList : [];
     const profitMap = new Map();
@@ -74,10 +104,10 @@ async function enrichSalesWithProfit(salesList, productCollection, purchaseColle
     const getImeiStr = (im) =>
         typeof im === 'object' && im !== null ? String(im.imei1 || im.imei || '').trim().toLowerCase() : String(im || '').trim().toLowerCase();
 
-    const resolveItemCost = (item) => {
+    const resolveUnitOrTotalItemCost = (item, useFullSoldQty = false) => {
         const origQty = Math.max(1, Number(item?.quantity) || 1);
         const returnedQty = Math.max(0, Number(item?.returnedQuantity) || 0);
-        const effectiveQty = Math.max(0, origQty - returnedQty);
+        const effectiveQty = useFullSoldQty ? origQty : Math.max(0, origQty - returnedQty);
         if (effectiveQty === 0) return 0;
 
         if (hasSavedTotalCost(item)) {
@@ -142,7 +172,32 @@ async function enrichSalesWithProfit(salesList, productCollection, purchaseColle
             )
         );
         const items = Array.isArray(sale?.items) ? sale.items : [];
-        const saleCost = Math.round(items.reduce((sum, it) => sum + resolveItemCost(it), 0));
+        const saleReturns = Array.isArray(sale?.returns) ? sale.returns : [];
+        const hasNewEngineReturns = saleReturns.some((r) => r && r.newReturnEngine === true);
+
+        let saleCost = 0;
+        if (hasNewEngineReturns) {
+            const originalSaleCost = Math.round(
+                items.reduce((sum, it) => sum + resolveUnitOrTotalItemCost(it, true), 0)
+            );
+            let costAdjustments = 0;
+            for (const ret of saleReturns) {
+                if (ret && ret.newReturnEngine === true) {
+                    costAdjustments += Math.round((Number(ret.replacementCost) || 0) - (Number(ret.recoveredAssetCost) || 0));
+                } else if (ret && ret.restock !== false) {
+                    const lItems = Array.isArray(ret.items) ? ret.items : [];
+                    for (const li of lItems) {
+                        const mIt = items[li.itemIndex] || items.find((x) => String(x.productId) === String(li.productId));
+                        const uCost = Number(mIt?.costPrice) || 0;
+                        costAdjustments -= Math.round(uCost * (Number(li.quantity) || 0));
+                    }
+                }
+            }
+            saleCost = Math.round(Math.max(0, originalSaleCost + costAdjustments));
+        } else {
+            saleCost = Math.round(items.reduce((sum, it) => sum + resolveUnitOrTotalItemCost(it, false), 0));
+        }
+
         const saleProfit = Math.round(netRevenue - saleCost);
 
         totalCost = Math.round(totalCost + saleCost);
@@ -322,6 +377,8 @@ const getSalesReport = async (req, res) => {
                                 totalRevenue: { $sum: { $ifNull: ["$totalPayable", 0] } },
                                 totalCollection: { $sum: { $ifNull: ["$paidAmount", 0] } },
                                 totalDue: { $sum: { $ifNull: ["$dueAmount", 0] } },
+                                totalRefundAmount: { $sum: { $ifNull: ["$cashRefunded", { $ifNull: ["$refundAmount", 0] }] } },
+                                totalReturnCredit: { $sum: { $ifNull: ["$refundAmount", 0] } },
                                 totalSubtotal: { $sum: { $ifNull: ["$subtotal", 0] } },
                                 totalDiscount: { $sum: { $ifNull: ["$discountAmount", 0] } },
                                 totalDeliveryFee: { $sum: { $ifNull: ["$deliveryFee", 0] } },
@@ -342,9 +399,11 @@ const getSalesReport = async (req, res) => {
                                 totalPayable: { $ifNull: ["$totalPayable", 0] },
                                 deliveryFee: { $ifNull: ["$deliveryFee", 0] },
                                 refundAmount: { $ifNull: ["$refundAmount", 0] },
+                                cashRefunded: { $ifNull: ["$cashRefunded", 0] },
                                 totalCost: 1,
                                 grossProfit: 1,
-                                items: { $ifNull: ["$items", []] }
+                                items: { $ifNull: ["$items", []] },
+                                returns: { $ifNull: ["$returns", []] }
                             }
                         }
                     ]
@@ -360,6 +419,8 @@ const getSalesReport = async (req, res) => {
                     totalRevenue: { $sum: { $ifNull: ["$totalPayable", 0] } },
                     totalCollection: { $sum: { $ifNull: ["$paidAmount", 0] } },
                     totalDue: { $sum: { $ifNull: ["$dueAmount", 0] } },
+                    totalRefundAmount: { $sum: { $ifNull: ["$cashRefunded", { $ifNull: ["$refundAmount", 0] }] } },
+                    totalReturnCredit: { $sum: { $ifNull: ["$refundAmount", 0] } },
                     totalSubtotal: { $sum: { $ifNull: ["$subtotal", 0] } },
                     totalDiscount: { $sum: { $ifNull: ["$discountAmount", 0] } },
                     totalDeliveryFee: { $sum: { $ifNull: ["$deliveryFee", 0] } },
@@ -382,9 +443,11 @@ const getSalesReport = async (req, res) => {
                                 totalPayable: 1,
                                 deliveryFee: 1,
                                 refundAmount: 1,
+                                cashRefunded: 1,
                                 totalCost: 1,
                                 grossProfit: 1,
-                                items: 1
+                                items: 1,
+                                returns: 1
                             }
                         }
                     )
@@ -397,6 +460,8 @@ const getSalesReport = async (req, res) => {
             totalRevenue: 0,
             totalCollection: 0,
             totalDue: 0,
+            totalRefundAmount: 0,
+            totalReturnCredit: 0,
             totalSubtotal: 0,
             totalDiscount: 0,
             totalDeliveryFee: 0,
@@ -468,7 +533,7 @@ const getSalesReport = async (req, res) => {
 };
 
 const getSaleById = async (req, res) => {
-    const { salesCollection, productCollection, purchaseCollection } = getCollections();
+    const { salesCollection, productCollection, purchaseCollection, returnCollection } = getCollections();
 
     try {
         const { id } = req.params;
@@ -554,11 +619,14 @@ const getSaleById = async (req, res) => {
                 .toArray()
             : Promise.resolve([]);
 
-        const [{ totalCost, totalProfit }, fetchedProducts, linkedExchangeDoc, customerAgg] = await Promise.all([
+        const [{ totalCost, totalProfit }, fetchedProducts, linkedExchangeDoc, customerAgg, liveReturnRecords] = await Promise.all([
             enrichSalesWithProfit([sale], productCollection, purchaseCollection),
             productsPromise,
             linkedExchangePromise,
-            customerSummaryPromise
+            customerSummaryPromise,
+            returnCollection
+                ? returnCollection.find({ saleIdStr: sale._id.toString() }).sort({ createdAt: -1 }).toArray()
+                : Promise.resolve([])
         ]);
 
         const productMap = new Map(fetchedProducts.map((p) => [p._id.toString(), p]));
@@ -741,7 +809,8 @@ const getSaleById = async (req, res) => {
             grossProfit: totalProfit,
             profitMargin,
             customerSummary,
-            linkedExchange
+            linkedExchange,
+            returnRecords: liveReturnRecords
         });
     } catch (err) {
         console.error("Error fetching sale details:", err);
@@ -864,6 +933,7 @@ const createSale = async (req, res) => {
         saleData.orderStatus = saleData.orderStatus || "completed";
         saleData.returnStatus = saleData.returnStatus || "none";
         saleData.refundAmount = Number(saleData.refundAmount) || 0;
+        saleData.cashRefunded = Number(saleData.cashRefunded) || 0;
         saleData.returns = Array.isArray(saleData.returns) ? saleData.returns : [];
 
         // Helper to normalize and extract IMEI strings for comparison
@@ -945,6 +1015,9 @@ const createSale = async (req, res) => {
                 let deductedExtraCost = 0;
                 let fallbackBaseUnitCost = 0;
                 let fallbackEffectiveUnitCost = 0;
+                let matchedBatchSupplierId = null;
+                let matchedBatchSupplierName = '';
+                let matchedBatchInvoiceNo = '';
 
                 product.variants = product.variants.map((variant) => {
                     const soldVariantId = String(soldItem.variantId || '').trim();
@@ -1003,6 +1076,11 @@ const createSale = async (req, res) => {
                             if (matchedCount <= 0) continue;
 
                             const step = deductBatchCost(batch, Math.min(matchedCount, qtyToDeduct));
+                            if (step.deducted > 0 && !matchedBatchSupplierName && batch.supplierType !== 'return') {
+                                matchedBatchSupplierId = batch.supplierId || null;
+                                matchedBatchSupplierName = batch.supplierName || '';
+                                matchedBatchInvoiceNo = batch.invoiceNo || '';
+                            }
                             qtyToDeduct -= step.deducted;
                             deductedQty += step.deducted;
                             deductedBaseCost += step.baseCost;
@@ -1026,6 +1104,11 @@ const createSale = async (req, res) => {
                             const available = Number(batch.remainingQuantity) || 0;
                             if (available > 0) {
                                 const step = deductBatchCost(batch, qtyToDeduct);
+                                if (step.deducted > 0 && !matchedBatchSupplierName && batch.supplierType !== 'return') {
+                                    matchedBatchSupplierId = batch.supplierId || null;
+                                    matchedBatchSupplierName = batch.supplierName || '';
+                                    matchedBatchInvoiceNo = batch.invoiceNo || '';
+                                }
                                 qtyToDeduct -= step.deducted;
                                 deductedQty += step.deducted;
                                 deductedBaseCost += step.baseCost;
@@ -1087,6 +1170,9 @@ const createSale = async (req, res) => {
                 soldItem.totalExtraCost = totalExtraCost;
                 soldItem.totalCost = totalItemCost;
                 soldItem.costPrice = Math.round(totalItemCost / soldQty);
+                if (matchedBatchSupplierId) soldItem.supplierId = matchedBatchSupplierId;
+                if (matchedBatchSupplierName) soldItem.supplierName = matchedBatchSupplierName;
+                if (matchedBatchInvoiceNo) soldItem.purchaseInvoiceNo = matchedBatchInvoiceNo;
             }
 
             const bulkOperations = [];
@@ -1280,10 +1366,505 @@ const collectSaleDue = async (req, res) => {
     }
 };
 
+function mergeUniqueImeis(existingList, additions) {
+    const result = Array.isArray(existingList) ? [...existingList] : [];
+    const seen = new Set(result.map(getImeiLowerKey).filter(Boolean));
+    for (const im of (Array.isArray(additions) ? additions : [])) {
+        const key = getImeiLowerKey(im);
+        if (key && !seen.has(key)) {
+            seen.add(key);
+            result.push(im);
+        }
+    }
+    return result;
+}
+
+function restockVariantInventory(variant, saleItem, returnQty, matchedImeis, returnNo, saleInvoiceNo, now) {
+    const updatedImeis = matchedImeis.length > 0
+        ? mergeUniqueImeis(variant.imeis, matchedImeis)
+        : variant.imeis;
+
+    let qtyToRestore = returnQty;
+    let imeiCursor = 0;
+    const batches = Array.isArray(variant.batches) ? variant.batches.map((b) => ({ ...b })) : [];
+
+    if (batches.length > 0) {
+        const targetBasePrice = Number(saleItem?.baseCostPrice);
+        const hasTargetBase = Number.isFinite(targetBasePrice) && targetBasePrice > 0;
+
+        // Restore into depleted batches in reverse order, preferring matching unit base cost first
+        const candidateIndices = [];
+        if (hasTargetBase) {
+            for (let i = batches.length - 1; i >= 0; i--) {
+                const b = batches[i];
+                const cap = Math.max(0, (Number(b.receivedQuantity) || 0) - (Number(b.remainingQuantity) || 0));
+                if (cap > 0 && Number(b.purchasePrice) === targetBasePrice) {
+                    candidateIndices.push(i);
+                }
+            }
+        }
+        for (let i = batches.length - 1; i >= 0; i--) {
+            if (candidateIndices.includes(i)) continue;
+            const b = batches[i];
+            const cap = Math.max(0, (Number(b.receivedQuantity) || 0) - (Number(b.remainingQuantity) || 0));
+            if (cap > 0) {
+                candidateIndices.push(i);
+            }
+        }
+
+        for (const bIdx of candidateIndices) {
+            if (qtyToRestore <= 0) break;
+            const batch = batches[bIdx];
+            const recQty = Math.max(0, Number(batch.receivedQuantity) || 0);
+            const curRem = Math.max(0, Number(batch.remainingQuantity) || 0);
+            const capacity = Math.max(0, recQty - curRem);
+            const restoreAmt = Math.min(qtyToRestore, capacity);
+            if (restoreAmt <= 0) continue;
+
+            const nextRem = curRem + restoreAmt;
+            let nextRemExtra = batch.remainingExtraCost;
+            if (batch.allocatedExtraCost !== undefined && batch.allocatedExtraCost !== null && recQty > 0) {
+                const allocExtra = Math.max(0, Number(batch.allocatedExtraCost) || 0);
+                nextRemExtra = nextRem >= recQty
+                    ? allocExtra
+                    : Math.round((allocExtra * nextRem) / recQty);
+            }
+
+            const batchImeisSlice = matchedImeis.slice(imeiCursor, imeiCursor + restoreAmt);
+            imeiCursor += batchImeisSlice.length;
+
+            batches[bIdx] = {
+                ...batch,
+                remainingQuantity: nextRem,
+                ...(nextRemExtra !== undefined ? { remainingExtraCost: nextRemExtra } : {}),
+                ...(batchImeisSlice.length > 0 || batch.imeis !== undefined
+                    ? { imeis: mergeUniqueImeis(batch.imeis, batchImeisSlice) }
+                    : {})
+            };
+
+            qtyToRestore -= restoreAmt;
+        }
+    }
+
+    if (qtyToRestore > 0) {
+        const overflowImeis = matchedImeis.slice(imeiCursor);
+        const unitBase = Math.round(Math.max(0, Number(saleItem?.baseCostPrice ?? saleItem?.costPrice) || 0));
+        const unitExtra = Math.round(Math.max(0, Number(saleItem?.extraUnitCost) || 0));
+        const overflowExtra = Math.round(unitExtra * qtyToRestore);
+        batches.push({
+            batchId: new ObjectId().toString(),
+            invoiceNo: `${returnNo} (${saleInvoiceNo || 'RETURN'})`,
+            supplierId: null,
+            supplierName: 'Customer Return',
+            supplierType: 'return',
+            purchasePrice: unitBase,
+            receivedQuantity: qtyToRestore,
+            remainingQuantity: qtyToRestore,
+            allocatedExtraCost: overflowExtra,
+            remainingExtraCost: overflowExtra,
+            imeis: overflowImeis,
+            purchaseDate: now.toISOString(),
+            createdAt: now
+        });
+    }
+
+    return {
+        ...variant,
+        quantity: Math.max(0, (Number(variant.quantity) || 0) + returnQty),
+        batches,
+        imeis: updatedImeis,
+        updatedAt: now
+    };
+}
+
+const returnSale = async (req, res) => {
+    const { salesCollection, productCollection, purchaseCollection } = getCollections();
+
+    try {
+        const id = String(req.params.id || '').trim();
+        if (!id) {
+            return res.status(400).send({ success: false, message: "Sale ID is required" });
+        }
+
+        const query = ObjectId.isValid(id)
+            ? { $or: [{ _id: new ObjectId(id) }, { invoiceNo: id }] }
+            : { invoiceNo: id };
+
+        const sale = await salesCollection.findOne(query);
+        if (!sale) {
+            return res.status(404).send({ success: false, message: "Sale record not found" });
+        }
+
+        if (String(sale.orderStatus || '').toLowerCase() === 'cancelled') {
+            return res.status(400).send({ success: false, message: "Cannot return a cancelled sale" });
+        }
+
+        if (sale.isExchange === true || String(sale.saleType || '').toLowerCase() === 'exchange') {
+            return res.status(400).send({
+                success: false,
+                message: "Exchange sales must be managed from the Exchange module"
+            });
+        }
+
+        const saleItems = Array.isArray(sale.items) ? sale.items : [];
+        if (saleItems.length === 0) {
+            return res.status(400).send({ success: false, message: "Sale has no items to return" });
+        }
+
+        const allAlreadyReturned = saleItems.every(
+            (it) => (Number(it?.returnedQuantity) || 0) >= Math.max(1, Number(it?.quantity) || 1)
+        );
+        if (String(sale.returnStatus || 'none').toLowerCase() === 'fully_returned' || allAlreadyReturned) {
+            return res.status(400).send({
+                success: false,
+                message: "All items in this sale have already been returned"
+            });
+        }
+
+        const reqItems = Array.isArray(req.body?.items) ? req.body.items : [];
+        if (reqItems.length === 0) {
+            return res.status(400).send({
+                success: false,
+                message: "Select at least one item to return"
+            });
+        }
+
+        const seenIndices = new Set();
+        const validatedReturns = [];
+
+        for (const reqItem of reqItems) {
+            const itemIndex = Number(reqItem?.itemIndex);
+            if (!Number.isInteger(itemIndex) || itemIndex < 0 || itemIndex >= saleItems.length) {
+                return res.status(400).send({
+                    success: false,
+                    message: "Invalid item index in return request"
+                });
+            }
+            if (seenIndices.has(itemIndex)) {
+                return res.status(400).send({
+                    success: false,
+                    message: "Duplicate item index in return request"
+                });
+            }
+            seenIndices.add(itemIndex);
+
+            const saleItem = saleItems[itemIndex];
+            const origQty = Math.max(1, Number(saleItem.quantity) || 1);
+            const alreadyReturnedQty = Math.max(0, Number(saleItem.returnedQuantity) || 0);
+            const remainingQty = Math.max(0, origQty - alreadyReturnedQty);
+
+            const reqQty = Number(reqItem?.quantity);
+            if (!Number.isInteger(reqQty) || reqQty < 1 || reqQty > remainingQty) {
+                return res.status(400).send({
+                    success: false,
+                    message: `Invalid return quantity for ${saleItem.name || 'item'} (max ${remainingQty})`
+                });
+            }
+
+            const soldImeis = Array.isArray(saleItem.imeis)
+                ? saleItem.imeis.map(normalizeImeiObj).filter(Boolean)
+                : [];
+            const alreadyReturnedImeis = Array.isArray(saleItem.returnedImeis)
+                ? saleItem.returnedImeis
+                : [];
+
+            let matchedImeis = [];
+            if (soldImeis.length > 0) {
+                const reqImeis = Array.isArray(reqItem?.imeis) ? reqItem.imeis : [];
+                if (reqImeis.length !== reqQty) {
+                    return res.status(400).send({
+                        success: false,
+                        message: `Select exact IMEI(s) (${reqQty}) for ${saleItem.name || 'item'}`
+                    });
+                }
+
+                const soldImeiMap = new Map(soldImeis.map((im) => [im.imei1.toLowerCase(), im]));
+                const returnedKeySet = new Set(alreadyReturnedImeis.map(getImeiLowerKey).filter(Boolean));
+                const pickedKeys = new Set();
+
+                for (const rawIm of reqImeis) {
+                    const key = getImeiLowerKey(rawIm);
+                    if (!key || !soldImeiMap.has(key)) {
+                        return res.status(400).send({
+                            success: false,
+                            message: `IMEI "${rawIm?.imei1 || rawIm}" does not belong to ${saleItem.name || 'this item'}`
+                        });
+                    }
+                    if (returnedKeySet.has(key)) {
+                        return res.status(400).send({
+                            success: false,
+                            message: `IMEI "${soldImeiMap.get(key).imei1}" has already been returned`
+                        });
+                    }
+                    if (pickedKeys.has(key)) {
+                        return res.status(400).send({
+                            success: false,
+                            message: `Duplicate IMEI "${soldImeiMap.get(key).imei1}" selected`
+                        });
+                    }
+                    pickedKeys.add(key);
+                    matchedImeis.push(soldImeiMap.get(key));
+                }
+            }
+
+            validatedReturns.push({
+                itemIndex,
+                saleItem,
+                reqQty,
+                origQty,
+                alreadyReturnedQty,
+                alreadyReturnedImeis,
+                matchedImeis
+            });
+        }
+
+        const totalPayable = round2(Math.max(0, Number(sale.totalPayable) || 0));
+        const existingRefundAmount = round2(Math.max(0, Number(sale.refundAmount) || 0));
+        const maxReturnCredit = round2(Math.max(0, totalPayable - existingRefundAmount));
+
+        const rawRefund = req.body?.refundAmount;
+        const parsedRefund = Number(rawRefund);
+        if (rawRefund === undefined || rawRefund === null || rawRefund === '' || !Number.isFinite(parsedRefund)) {
+            return res.status(400).send({
+                success: false,
+                message: "A valid return credit amount is required"
+            });
+        }
+
+        const returnAmount = round2(parsedRefund);
+        if (returnAmount < 0 || returnAmount > maxReturnCredit) {
+            return res.status(400).send({
+                success: false,
+                message: `Return credit amount must be between 0 and ${maxReturnCredit}`
+            });
+        }
+
+        const currentDue = round2(Math.max(0, Number(sale.dueAmount) || 0));
+        const currentPaid = round2(Math.max(0, Number(sale.paidAmount) || 0));
+        const dueAdjusted = round2(Math.min(currentDue, returnAmount));
+        const cashRefund = round2(Math.max(0, returnAmount - dueAdjusted));
+        const newDueAmount = round2(Math.max(0, currentDue - dueAdjusted));
+        const newPaidAmount = round2(Math.max(0, currentPaid - cashRefund));
+        const newRefundAmount = round2(existingRefundAmount + returnAmount);
+        const newPaymentStatus = newDueAmount === 0 ? "paid" : (newPaidAmount > 0 ? "partial" : "due");
+
+        const ALLOWED_METHODS = ["Cash", "bKash", "Nagad", "Card", "Rocket", "Bank Transfer", "Others"];
+        const requestedMethod = String(req.body?.refundMethod || 'Cash').trim();
+        const matchedMethod = ALLOWED_METHODS.find((m) => m.toLowerCase() === requestedMethod.toLowerCase());
+        const resolvedRefundMethod = matchedMethod || requestedMethod || "Cash";
+
+        const shouldRestock = req.body?.restock !== false;
+        const cleanReason = String(req.body?.reason || '').trim() || "Customer return";
+        const now = new Date();
+        const returnNo = generateSaleReturnNo();
+
+        const updatedItems = saleItems.map((it) => ({ ...it }));
+        const returnedItemSnapshots = [];
+
+        for (const entry of validatedReturns) {
+            const {
+                itemIndex,
+                saleItem,
+                reqQty,
+                origQty,
+                alreadyReturnedQty,
+                alreadyReturnedImeis,
+                matchedImeis
+            } = entry;
+
+            const newReturnedQty = alreadyReturnedQty + reqQty;
+            const mergedReturnedImeis = [...alreadyReturnedImeis, ...matchedImeis];
+            const itemReturnStatus = newReturnedQty >= origQty ? 'fully_returned' : 'partial';
+
+            updatedItems[itemIndex] = {
+                ...updatedItems[itemIndex],
+                returnedQuantity: newReturnedQty,
+                returnedImeis: mergedReturnedImeis,
+                returnStatus: itemReturnStatus
+            };
+
+            returnedItemSnapshots.push({
+                itemIndex,
+                productId: saleItem.productId || null,
+                variantId: saleItem.variantId || null,
+                name: saleItem.name || 'Item',
+                variantTitle: saleItem.variantTitle || 'Standard',
+                barcode: saleItem.barcode || '',
+                quantity: reqQty,
+                unitPrice: Number(saleItem.unitPrice) || 0,
+                imeis: matchedImeis
+            });
+        }
+
+        const isFullReturn = updatedItems.every(
+            (it) => (Number(it.returnedQuantity) || 0) >= Math.max(1, Number(it.quantity) || 1)
+        );
+        const newReturnStatus = isFullReturn ? 'fully_returned' : 'partial';
+
+        const draftUpdatedSale = {
+            ...sale,
+            items: updatedItems,
+            refundAmount: newRefundAmount
+        };
+        const profitStats = await enrichSalesWithProfit(
+            [draftUpdatedSale],
+            productCollection,
+            purchaseCollection
+        );
+
+        const returnRecord = {
+            returnNo,
+            returnId: returnNo,
+            returnDate: now,
+            date: now,
+            reason: cleanReason,
+            restock: shouldRestock,
+            refundAmount: returnAmount,
+            dueAdjusted,
+            cashRefunded: cashRefund,
+            refundMethod: cashRefund > 0 ? resolvedRefundMethod : "Due Adjustment",
+            items: returnedItemSnapshots
+        };
+
+        const setPayload = {
+            items: updatedItems,
+            returnStatus: newReturnStatus,
+            refundAmount: newRefundAmount,
+            dueAmount: newDueAmount,
+            paidAmount: newPaidAmount,
+            paymentStatus: newPaymentStatus,
+            totalCost: profitStats.totalCost,
+            grossProfit: profitStats.totalProfit,
+            updatedAt: now
+        };
+
+        const updateOp = Array.isArray(sale.returns)
+            ? { $set: setPayload, $push: { returns: returnRecord } }
+            : { $set: { ...setPayload, returns: [returnRecord] } };
+
+        const atomicFilter = {
+            _id: sale._id,
+            $or: [
+                { refundAmount: existingRefundAmount },
+                ...(existingRefundAmount === 0 ? [{ refundAmount: { $exists: false } }] : [])
+            ]
+        };
+
+        const updatedResult = await salesCollection.findOneAndUpdate(
+            atomicFilter,
+            updateOp,
+            { returnDocument: 'after' }
+        );
+
+        const updatedSale = updatedResult && (updatedResult._id ? updatedResult : updatedResult.value);
+        if (!updatedSale) {
+            return res.status(409).send({
+                success: false,
+                message: "Sale record changed concurrently. Please refresh and try again."
+            });
+        }
+
+        if (shouldRestock) {
+            const productIdsToRestock = [
+                ...new Set(
+                    validatedReturns
+                        .map((entry) => entry.saleItem?.productId)
+                        .filter((pid) => pid && ObjectId.isValid(pid))
+                        .map((pid) => pid.toString())
+                )
+            ].map((pid) => new ObjectId(pid));
+
+            if (productIdsToRestock.length > 0) {
+                const fetchedProducts = await productCollection
+                    .find({ _id: { $in: productIdsToRestock } })
+                    .toArray();
+                const productMap = new Map(fetchedProducts.map((p) => [p._id.toString(), p]));
+
+                for (const entry of validatedReturns) {
+                    const { saleItem, reqQty, matchedImeis } = entry;
+                    if (!saleItem?.productId) continue;
+
+                    const prod = productMap.get(saleItem.productId.toString());
+                    if (!prod || !Array.isArray(prod.variants) || prod.variants.length === 0) continue;
+
+                    const sVarId = String(saleItem.variantId || '').trim();
+                    const sBarcode = String(saleItem.barcode || '').trim().toLowerCase();
+                    const sTitle = String(saleItem.variantTitle || '').trim().toLowerCase();
+
+                    let matchedIdx = prod.variants.findIndex(
+                        (v) => sVarId && String(v.variantId || '').trim() === sVarId
+                    );
+                    if (matchedIdx === -1 && sBarcode) {
+                        matchedIdx = prod.variants.findIndex(
+                            (v) => String(v.barcode || '').trim().toLowerCase() === sBarcode
+                        );
+                    }
+                    if (matchedIdx === -1 && sTitle) {
+                        matchedIdx = prod.variants.findIndex(
+                            (v) => String(v.title || '').trim().toLowerCase() === sTitle
+                        );
+                    }
+                    if (matchedIdx === -1 && prod.variants.length === 1) {
+                        matchedIdx = 0;
+                    }
+                    if (matchedIdx === -1) continue;
+
+                    prod.variants[matchedIdx] = restockVariantInventory(
+                        prod.variants[matchedIdx],
+                        saleItem,
+                        reqQty,
+                        matchedImeis,
+                        returnNo,
+                        sale.invoiceNo,
+                        now
+                    );
+                }
+
+                const bulkOperations = [];
+                for (const prod of productMap.values()) {
+                    const totalStock = prod.variants.reduce(
+                        (sum, v) => sum + (Number(v.quantity) || 0),
+                        0
+                    );
+                    bulkOperations.push({
+                        updateOne: {
+                            filter: { _id: prod._id },
+                            update: {
+                                $set: {
+                                    variants: prod.variants,
+                                    quantity: totalStock,
+                                    updatedAt: now
+                                }
+                            }
+                        }
+                    });
+                }
+
+                if (bulkOperations.length > 0) {
+                    await productCollection.bulkWrite(bulkOperations, { ordered: false });
+                }
+            }
+        }
+
+        res.send({
+            success: true,
+            message: isFullReturn
+                ? `Sale ${sale.invoiceNo} returned in full`
+                : `Partial return (${returnNo}) processed successfully`,
+            returnRecord,
+            sale: updatedSale
+        });
+    } catch (err) {
+        console.error("Error processing sale return:", err);
+        res.status(500).send({ success: false, message: "Failed to process sale return" });
+    }
+};
+
 module.exports = {
     getSalesReport,
     getSaleById,
     getAllSales,
     createSale,
-    collectSaleDue
+    collectSaleDue,
+    returnSale
 };

@@ -4,7 +4,8 @@ const {
     getSaleById,
     getAllSales,
     createSale,
-    collectSaleDue
+    collectSaleDue,
+    deleteSale
 } = require('./sales.controller');
 const { processSaleReturn } = require('../returns/returns.controller');
 
@@ -14,6 +15,7 @@ router.get("/sales/report", getSalesReport);
 router.get("/sales/:id", getSaleById);
 router.get("/sales", getAllSales);
 router.post("/sale", createSale);
+router.delete("/sale/:id", deleteSale);
 router.patch("/sales/:id/collect-due", collectSaleDue);
 router.post("/sales/:id/return", processSaleReturn);
 

@@ -2,6 +2,7 @@ const { ObjectId } = require('mongodb');
 const crypto = require('crypto');
 const { getCollections } = require('../../config/db');
 const { deductBatchCost, getBatchFallbackUnitCost } = require('../../utils/batchCost');
+const { findMatchingVariantIndex } = require('../../utils/restockInventory');
 
 const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
 
@@ -361,13 +362,67 @@ const getSalesReport = async (req, res) => {
         const limitNum = Math.max(1, Math.min(200, parseInt(limit, 10) || 10));
         const skipNum = (pageNum - 1) * limitNum;
 
-        const allowedSortFields = ['createdAt', 'totalPayable', 'paidAmount', 'dueAmount', 'totalCartItems'];
+        const allowedSortFields = ['createdAt', 'totalPayable', 'paidAmount', 'netCollection', 'dueAmount', 'totalCartItems'];
         const sortField = allowedSortFields.includes(sortBy) ? sortBy : 'createdAt';
         const sortDirection = sortOrder === 'asc' ? 1 : -1;
+
+        const netCollectionStages = [
+            {
+                $addFields: {
+                    grossCashCollected: {
+                        $cond: [
+                            { $eq: ["$orderStatus", "cancelled"] },
+                            0,
+                            {
+                                $cond: [
+                                    { $gt: [{ $size: { $ifNull: ["$payments", []] } }, 0] },
+                                    {
+                                        $reduce: {
+                                            input: "$payments",
+                                            initialValue: 0,
+                                            in: {
+                                                $add: [
+                                                    "$$value",
+                                                    {
+                                                        $cond: [
+                                                            { $ne: ["$$this.method", "Exchange"] },
+                                                            { $ifNull: ["$$this.amount", 0] },
+                                                            0
+                                                        ]
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    },
+                                    {
+                                        $cond: [
+                                            { $ne: [{ $ifNull: ["$paymentMethod", "Cash"] }, "Exchange"] },
+                                            { $ifNull: ["$paidAmount", 0] },
+                                            { $ifNull: ["$cashPaid", 0] }
+                                        ]
+                                    }
+                                ]
+                            }
+                        ]
+                    },
+                    effectiveCashRefunded: {
+                        $ifNull: ["$cashRefunded", { $ifNull: ["$refundAmount", 0] }]
+                    }
+                }
+            },
+            {
+                $addFields: {
+                    netCollection: {
+                        $round: [{ $subtract: ["$grossCashCollected", "$effectiveCashRefunded"] }, 2]
+                    }
+                }
+            }
+        ];
 
         // High-performance aggregation pipeline with $facet
         const pipeline = [
             { $match: matchQuery },
+            ...netCollectionStages,
             {
                 $facet: {
                     summary: [
@@ -375,9 +430,10 @@ const getSalesReport = async (req, res) => {
                             $group: {
                                 _id: null,
                                 totalRevenue: { $sum: { $ifNull: ["$totalPayable", 0] } },
-                                totalCollection: { $sum: { $ifNull: ["$paidAmount", 0] } },
+                                totalCollection: { $sum: { $ifNull: ["$netCollection", 0] } },
+                                grossCollection: { $sum: { $ifNull: ["$grossCashCollected", 0] } },
                                 totalDue: { $sum: { $ifNull: ["$dueAmount", 0] } },
-                                totalRefundAmount: { $sum: { $ifNull: ["$cashRefunded", { $ifNull: ["$refundAmount", 0] }] } },
+                                totalRefundAmount: { $sum: { $ifNull: ["$effectiveCashRefunded", 0] } },
                                 totalReturnCredit: { $sum: { $ifNull: ["$refundAmount", 0] } },
                                 totalSubtotal: { $sum: { $ifNull: ["$subtotal", 0] } },
                                 totalDiscount: { $sum: { $ifNull: ["$discountAmount", 0] } },
@@ -413,13 +469,15 @@ const getSalesReport = async (req, res) => {
 
         // Overall lifetime summary (unfiltered stats) for baseline/comparison
         const overallPipeline = [
+            ...netCollectionStages,
             {
                 $group: {
                     _id: null,
                     totalRevenue: { $sum: { $ifNull: ["$totalPayable", 0] } },
-                    totalCollection: { $sum: { $ifNull: ["$paidAmount", 0] } },
+                    totalCollection: { $sum: { $ifNull: ["$netCollection", 0] } },
+                    grossCollection: { $sum: { $ifNull: ["$grossCashCollected", 0] } },
                     totalDue: { $sum: { $ifNull: ["$dueAmount", 0] } },
-                    totalRefundAmount: { $sum: { $ifNull: ["$cashRefunded", { $ifNull: ["$refundAmount", 0] }] } },
+                    totalRefundAmount: { $sum: { $ifNull: ["$effectiveCashRefunded", 0] } },
                     totalReturnCredit: { $sum: { $ifNull: ["$refundAmount", 0] } },
                     totalSubtotal: { $sum: { $ifNull: ["$subtotal", 0] } },
                     totalDiscount: { $sum: { $ifNull: ["$discountAmount", 0] } },
@@ -1860,11 +1918,321 @@ const returnSale = async (req, res) => {
     }
 };
 
+const deleteSale = async (req, res) => {
+    const {
+        salesCollection,
+        productCollection,
+        returnCollection,
+        damagedItemCollection
+    } = getCollections();
+
+    try {
+        const id = String(req.params.id || '').trim();
+        if (!id) {
+            return res.status(400).send({ success: false, message: "Sale ID is required" });
+        }
+
+        const query = ObjectId.isValid(id)
+            ? { $or: [{ _id: new ObjectId(id) }, { invoiceNo: id }] }
+            : { invoiceNo: id };
+
+        const sale = await salesCollection.findOne(query);
+        if (!sale) {
+            return res.status(404).send({ success: false, message: "Sale record not found" });
+        }
+
+        // 1. Guard: exchange-linked sales must be deleted from All Exchanges
+        const isExchangeSale = Boolean(
+            sale.isExchange || sale.saleType === 'exchange' || sale.exchangeId || sale.exchangeNo
+        );
+        if (isExchangeSale) {
+            return res.status(400).send({
+                success: false,
+                message: "Cannot delete an exchange-linked sale directly. Please delete it from the All Exchanges page so trade-in inventory and exchange records stay in sync."
+            });
+        }
+
+        // 2. Guard: sales with embedded or live return/damage records must undo returns first
+        const hasEmbeddedReturns =
+            String(sale.returnStatus || 'none').toLowerCase() !== 'none' ||
+            (Array.isArray(sale.returns) && sale.returns.length > 0) ||
+            Number(sale.refundAmount) > 0 ||
+            Number(sale.cashRefunded) > 0 ||
+            (Array.isArray(sale.items) && sale.items.some((it) => Number(it?.returnedQuantity) > 0));
+
+        const [linkedReturnDoc, linkedDamagedDoc] = await Promise.all([
+            returnCollection.findOne(
+                { $or: [{ saleId: sale._id }, { saleIdStr: sale._id.toString() }] },
+                { projection: { _id: 1, returnNo: 1 } }
+            ),
+            damagedItemCollection.findOne(
+                { $or: [{ saleId: sale._id }, { saleId: sale._id.toString() }] },
+                { projection: { _id: 1 } }
+            )
+        ]);
+
+        if (hasEmbeddedReturns || linkedReturnDoc || linkedDamagedDoc) {
+            return res.status(400).send({
+                success: false,
+                message: `Cannot delete sale ${sale.invoiceNo || sale._id} because it has linked return/damage record(s). Please delete/undo the return(s) from the Returns page first.`
+            });
+        }
+
+        // 3. Pre-load affected products before deleting the sale document
+        const saleItems = Array.isArray(sale.items) ? sale.items : [];
+        const uniqueProductIds = [
+            ...new Set(
+                saleItems
+                    .map((it) => it?.productId)
+                    .filter((pid) => pid && ObjectId.isValid(pid))
+                    .map((pid) => pid.toString())
+            )
+        ].map((pid) => new ObjectId(pid));
+
+        const productMap = new Map();
+        if (uniqueProductIds.length > 0) {
+            const fetchedProducts = await productCollection
+                .find({ _id: { $in: uniqueProductIds } })
+                .toArray();
+            for (const prod of fetchedProducts) {
+                productMap.set(prod._id.toString(), prod);
+            }
+        }
+
+        // 4. Atomically claim and delete the sale document to prevent concurrent double-restock
+        const deleteRes = await salesCollection.findOneAndDelete({
+            _id: sale._id,
+            isExchange: { $ne: true },
+            saleType: { $ne: 'exchange' },
+            $or: [
+                { returnStatus: { $exists: false } },
+                { returnStatus: 'none' },
+                { returnStatus: '' },
+                { returnStatus: null }
+            ]
+        });
+        const deletedSale = deleteRes && (deleteRes._id ? deleteRes : deleteRes.value);
+        if (!deletedSale) {
+            return res.status(409).send({
+                success: false,
+                message: 'Sale was already deleted or modified concurrently. Please refresh.'
+            });
+        }
+
+        // 5. Restore sold stock, batches, remainingExtraCost, and IMEIs back to products
+        const restoreDeletedSaleVariant = (variant, soldItem, returnQty, matchedImeis, refNo, saleInvoiceNo, ts) => {
+            const updatedImeis = matchedImeis.length > 0
+                ? mergeUniqueImeis(variant.imeis, matchedImeis)
+                : variant.imeis;
+
+            let qtyToRestore = returnQty;
+            let imeiCursor = 0;
+            const batches = Array.isArray(variant.batches) ? variant.batches.map((b) => ({ ...b })) : [];
+
+            if (batches.length > 0) {
+                const targetInvoice = String(soldItem?.purchaseInvoiceNo || '').trim().toLowerCase();
+                const targetBasePrice = Number(soldItem?.baseCostPrice);
+                const hasTargetBase = Number.isFinite(targetBasePrice) && targetBasePrice > 0;
+
+                const candidateIndices = [];
+                const pushUnique = (idx) => {
+                    if (!candidateIndices.includes(idx)) candidateIndices.push(idx);
+                };
+                const getCap = (b) =>
+                    Math.max(0, (Number(b.receivedQuantity) || 0) - (Number(b.remainingQuantity) || 0));
+
+                // Priority 1: Exact purchaseInvoiceNo + matching base cost
+                if (targetInvoice && hasTargetBase) {
+                    for (let i = batches.length - 1; i >= 0; i--) {
+                        const b = batches[i];
+                        if (
+                            getCap(b) > 0 &&
+                            String(b.invoiceNo || '').trim().toLowerCase() === targetInvoice &&
+                            Number(b.purchasePrice) === targetBasePrice
+                        ) {
+                            pushUnique(i);
+                        }
+                    }
+                }
+                // Priority 2: Exact purchaseInvoiceNo
+                if (targetInvoice) {
+                    for (let i = batches.length - 1; i >= 0; i--) {
+                        const b = batches[i];
+                        if (getCap(b) > 0 && String(b.invoiceNo || '').trim().toLowerCase() === targetInvoice) {
+                            pushUnique(i);
+                        }
+                    }
+                }
+                // Priority 3: Matching unit base cost (reverse order)
+                if (hasTargetBase) {
+                    for (let i = batches.length - 1; i >= 0; i--) {
+                        const b = batches[i];
+                        if (getCap(b) > 0 && Number(b.purchasePrice) === targetBasePrice) {
+                            pushUnique(i);
+                        }
+                    }
+                }
+                // Priority 4: Any depleted batch (reverse order)
+                for (let i = batches.length - 1; i >= 0; i--) {
+                    if (getCap(batches[i]) > 0) {
+                        pushUnique(i);
+                    }
+                }
+
+                for (const bIdx of candidateIndices) {
+                    if (qtyToRestore <= 0) break;
+                    const batch = batches[bIdx];
+                    const recQty = Math.max(0, Number(batch.receivedQuantity) || 0);
+                    const curRem = Math.max(0, Number(batch.remainingQuantity) || 0);
+                    const capacity = Math.max(0, recQty - curRem);
+                    const restoreAmt = Math.min(qtyToRestore, capacity);
+                    if (restoreAmt <= 0) continue;
+
+                    const nextRem = curRem + restoreAmt;
+                    let nextRemExtra = batch.remainingExtraCost;
+                    if (batch.allocatedExtraCost !== undefined && batch.allocatedExtraCost !== null && recQty > 0) {
+                        const allocExtra = Math.max(0, Number(batch.allocatedExtraCost) || 0);
+                        nextRemExtra = nextRem >= recQty
+                            ? allocExtra
+                            : Math.round((allocExtra * nextRem) / recQty);
+                    }
+
+                    const batchImeisSlice = matchedImeis.slice(imeiCursor, imeiCursor + restoreAmt);
+                    imeiCursor += batchImeisSlice.length;
+
+                    batches[bIdx] = {
+                        ...batch,
+                        remainingQuantity: nextRem,
+                        ...(nextRemExtra !== undefined ? { remainingExtraCost: nextRemExtra } : {}),
+                        ...(batchImeisSlice.length > 0 || batch.imeis !== undefined
+                            ? { imeis: mergeUniqueImeis(batch.imeis, batchImeisSlice) }
+                            : {})
+                    };
+
+                    qtyToRestore -= restoreAmt;
+                }
+            }
+
+            if (qtyToRestore > 0) {
+                const overflowImeis = matchedImeis.slice(imeiCursor);
+                const unitBase = Math.round(
+                    Math.max(0, Number(soldItem?.baseCostPrice ?? soldItem?.costPrice) || 0)
+                );
+                const unitExtra = Math.round(Math.max(0, Number(soldItem?.extraUnitCost) || 0));
+                const overflowExtra = Math.round(unitExtra * qtyToRestore);
+                batches.push({
+                    batchId: new ObjectId().toString(),
+                    invoiceNo: `${refNo} (${saleInvoiceNo || 'SALE-DELETE'})`,
+                    supplierId: soldItem?.supplierId || null,
+                    supplierName: soldItem?.supplierName || 'Sale Reversal',
+                    supplierType: 'return',
+                    purchasePrice: unitBase,
+                    receivedQuantity: qtyToRestore,
+                    remainingQuantity: qtyToRestore,
+                    allocatedExtraCost: overflowExtra,
+                    remainingExtraCost: overflowExtra,
+                    imeis: overflowImeis,
+                    purchaseDate: ts.toISOString(),
+                    createdAt: ts
+                });
+            }
+
+            return {
+                ...variant,
+                quantity: Math.max(0, (Number(variant.quantity) || 0) + returnQty),
+                batches,
+                imeis: updatedImeis,
+                updatedAt: ts
+            };
+        };
+
+        const now = new Date();
+        const touchedProductIds = new Set();
+        let restoredUnits = 0;
+
+        for (const soldItem of Array.isArray(deletedSale.items) ? deletedSale.items : []) {
+            if (!soldItem?.productId || !ObjectId.isValid(soldItem.productId)) continue;
+            const product = productMap.get(soldItem.productId.toString());
+            if (!product || !Array.isArray(product.variants)) continue;
+
+            const qtyToRestore = Math.max(
+                0,
+                (Number(soldItem.quantity) || 0) - (Number(soldItem.returnedQuantity) || 0)
+            );
+            if (qtyToRestore <= 0) continue;
+
+            const vIdx = findMatchingVariantIndex(product.variants, soldItem);
+            if (vIdx === -1) continue;
+
+            const returnedImeiSet = new Set(
+                (Array.isArray(soldItem.returnedImeis) ? soldItem.returnedImeis : [])
+                    .map(getImeiLowerKey)
+                    .filter(Boolean)
+            );
+            const imeisToRestore = (Array.isArray(soldItem.imeis) ? soldItem.imeis : [])
+                .map(normalizeImeiObj)
+                .filter((im) => {
+                    if (!im) return false;
+                    const k = getImeiLowerKey(im);
+                    return k && !returnedImeiSet.has(k);
+                });
+
+            product.variants[vIdx] = restoreDeletedSaleVariant(
+                product.variants[vIdx],
+                soldItem,
+                qtyToRestore,
+                imeisToRestore,
+                `DEL-${deletedSale.invoiceNo || deletedSale._id}`,
+                deletedSale.invoiceNo || 'SALE-DELETE',
+                now
+            );
+
+            touchedProductIds.add(product._id.toString());
+            restoredUnits += qtyToRestore;
+        }
+
+        const bulkOperations = [];
+        for (const pid of touchedProductIds) {
+            const product = productMap.get(pid);
+            if (!product) continue;
+            const totalStock = product.variants.reduce((sum, v) => sum + (Number(v.quantity) || 0), 0);
+            bulkOperations.push({
+                updateOne: {
+                    filter: { _id: product._id },
+                    update: {
+                        $set: {
+                            variants: product.variants,
+                            quantity: totalStock,
+                            updatedAt: now
+                        }
+                    }
+                }
+            });
+        }
+
+        if (bulkOperations.length > 0) {
+            await productCollection.bulkWrite(bulkOperations, { ordered: false });
+        }
+
+        res.send({
+            success: true,
+            message: `Invoice #${deletedSale.invoiceNo || deletedSale._id} deleted and inventory restored`,
+            deletedId: deletedSale._id,
+            invoiceNo: deletedSale.invoiceNo || null,
+            restoredUnits
+        });
+    } catch (err) {
+        console.error("Error deleting sale:", err);
+        res.status(500).send({ success: false, message: "Failed to delete sale" });
+    }
+};
+
 module.exports = {
     getSalesReport,
     getSaleById,
     getAllSales,
     createSale,
     collectSaleDue,
-    returnSale
+    returnSale,
+    deleteSale
 };

@@ -146,6 +146,79 @@ const getOverview = async (req, res) => {
                                 }
                             }
                         ],
+                        cashInByDate: [
+                            { $match: { orderStatus: { $ne: 'cancelled' } } },
+                            {
+                                $addFields: {
+                                    effectivePayments: {
+                                        $cond: [
+                                            { $gt: [{ $size: { $ifNull: ['$payments', []] } }, 0] },
+                                            '$payments',
+                                            {
+                                                $cond: [
+                                                    {
+                                                        $and: [
+                                                            { $gt: [{ $ifNull: ['$paidAmount', 0] }, 0] },
+                                                            { $ne: [{ $ifNull: ['$paymentMethod', 'Cash'] }, 'Exchange'] }
+                                                        ]
+                                                    },
+                                                    [
+                                                        {
+                                                            method: { $ifNull: ['$paymentMethod', 'Cash'] },
+                                                            amount: { $ifNull: ['$paidAmount', 0] },
+                                                            date: '$dateObj'
+                                                        }
+                                                    ],
+                                                    []
+                                                ]
+                                            }
+                                        ]
+                                    }
+                                }
+                            },
+                            { $unwind: '$effectivePayments' },
+                            {
+                                $match: {
+                                    'effectivePayments.method': { $ne: 'Exchange' },
+                                    'effectivePayments.amount': { $gt: 0 }
+                                }
+                            },
+                            {
+                                $addFields: {
+                                    payDateObj: {
+                                        $ifNull: [
+                                            {
+                                                $convert: {
+                                                    input: '$effectivePayments.date',
+                                                    to: 'date',
+                                                    onError: null,
+                                                    onNull: null
+                                                }
+                                            },
+                                            '$dateObj'
+                                        ]
+                                    }
+                                }
+                            },
+                            {
+                                $addFields: {
+                                    payDateStr: {
+                                        $dateToString: {
+                                            format: '%Y-%m-%d',
+                                            date: '$payDateObj',
+                                            timezone: timeZone
+                                        }
+                                    }
+                                }
+                            },
+                            { $match: { payDateStr: { $gte: profitWindowStart, $lte: todayStr } } },
+                            {
+                                $group: {
+                                    _id: '$payDateStr',
+                                    totalCashIn: { $sum: { $ifNull: ['$effectivePayments.amount', 0] } }
+                                }
+                            }
+                        ],
                         todayProducts: [
                             { $match: { dateStr: todayStr } },
                             { $unwind: '$items' },
@@ -188,6 +261,7 @@ const getOverview = async (req, res) => {
                                     barcode: { $ifNull: ['$items.barcode', ''] },
                                     quantity: { $ifNull: ['$items.quantity', 1] },
                                     unitPrice: { $ifNull: ['$items.unitPrice', '$items.total', 0] },
+                                    priceType: { $ifNull: ['$items.priceType', '$priceType'] },
                                     total: { $ifNull: ['$items.total', 0] },
                                     image: {
                                         $ifNull: [
@@ -285,10 +359,52 @@ const getOverview = async (req, res) => {
                         ],
                         lifetimeSummary: [
                             {
+                                $addFields: {
+                                    saleCashIn: {
+                                        $cond: [
+                                            { $eq: ['$orderStatus', 'cancelled'] },
+                                            0,
+                                            {
+                                                $cond: [
+                                                    { $gt: [{ $size: { $ifNull: ['$payments', []] } }, 0] },
+                                                    {
+                                                        $sum: {
+                                                            $map: {
+                                                                input: {
+                                                                    $filter: {
+                                                                        input: '$payments',
+                                                                        as: 'p',
+                                                                        cond: {
+                                                                            $and: [
+                                                                                { $ne: ['$$p.method', 'Exchange'] },
+                                                                                { $gt: [{ $ifNull: ['$$p.amount', 0] }, 0] }
+                                                                            ]
+                                                                        }
+                                                                    }
+                                                                },
+                                                                as: 'cp',
+                                                                in: { $ifNull: ['$$cp.amount', 0] }
+                                                            }
+                                                        }
+                                                    },
+                                                    {
+                                                        $cond: [
+                                                            { $ne: [{ $ifNull: ['$paymentMethod', 'Cash'] }, 'Exchange'] },
+                                                            { $ifNull: ['$paidAmount', 0] },
+                                                            0
+                                                        ]
+                                                    }
+                                                ]
+                                            }
+                                        ]
+                                    }
+                                }
+                            },
+                            {
                                 $group: {
                                     _id: null,
                                     totalRevenue: { $sum: { $ifNull: ['$totalPayable', 0] } },
-                                    totalCollection: { $sum: { $ifNull: ['$paidAmount', 0] } },
+                                    totalCollection: { $sum: '$saleCashIn' },
                                     totalDue: { $sum: { $ifNull: ['$dueAmount', 0] } },
                                     totalOrders: { $sum: 1 }
                                 }
@@ -569,8 +685,13 @@ const getOverview = async (req, res) => {
         const todayData = sFacet.today?.[0] || { totalSales: 0, totalCollection: 0, totalDue: 0, soldUnits: 0, itemsList: [] };
         const yesterdayData = sFacet.yesterday?.[0] || { totalSales: 0, totalCollection: 0, totalDue: 0, soldUnits: 0, itemsList: [] };
 
+        const cashInByDateMap = new Map(
+            (sFacet.cashInByDate || []).map((row) => [row._id, round2(row.totalCashIn)])
+        );
+
         const todaySales = todayData.totalSales;
-        const todayCollection = todayData.totalCollection;
+        const todayCashIn = cashInByDateMap.get(todayStr) || 0;
+        const todayCollection = round2(todayCashIn - todayRefund);
         const soldUnits = todayData.soldUnits;
         const todayProducts = sFacet.todayProducts || [];
 
@@ -587,7 +708,8 @@ const getOverview = async (req, res) => {
         const yesterdayDueCollection = dueRecoveryMap.get(yesterdayStr) || 0;
 
         const yesterdaySales = yesterdayData.totalSales;
-        const yesterdayCollection = yesterdayData.totalCollection;
+        const yesterdayCashIn = cashInByDateMap.get(yesterdayStr) || 0;
+        const yesterdayCollection = round2(yesterdayCashIn - yesterdayRefund);
         const yesterdaySoldUnits = yesterdayData.soldUnits;
         const yesterdayUniqueProductsSold = (yesterdayData.itemsList || [])
             .flat()
@@ -800,8 +922,8 @@ const getOverview = async (req, res) => {
             const match = trendMap.get(dStr);
             const retMatch = windowReturnsMap.get(dStr);
             const sales = match ? match.sales : 0;
-            const collection = match ? match.collection : 0;
             const refund = retMatch ? round2(retMatch.cashRefunded || 0) : 0;
+            const collection = round2((cashInByDateMap.get(dStr) || 0) - refund);
             const profit = trendProfitMap.get(dStr) || 0;
             const orders = match ? match.orders : 0;
             const units = match ? match.units : 0;
@@ -863,6 +985,8 @@ const getOverview = async (req, res) => {
         const lowStockCount = alerts.filter(a => a.status === 'LOW_STOCK').length;
 
         // Prepared Store Summary mapped for both naming conventions
+        const lifetimeRefund = round2(lifetimeReturnStats.lifetimeRefund || 0);
+        const lifetimeNetCollection = round2((sFacet.lifetimeSummary?.[0]?.totalCollection || 0) - lifetimeRefund);
         const storeSummaryData = {
             catalogProducts: pFacet.stockSummary?.[0]?.totalCatalogProducts || 0,
             warehouseUnits: pFacet.stockSummary?.[0]?.totalStockUnits || 0,
@@ -871,10 +995,10 @@ const getOverview = async (req, res) => {
             totalCategories: categoryCount || 0,
             totalSuppliers: supplierCount || 0,
             lifetimeRevenue: lifetimeTotal,
-            lifetimeCollection: sFacet.lifetimeSummary?.[0]?.totalCollection || 0,
-            lifetimePaid: sFacet.lifetimeSummary?.[0]?.totalCollection || 0,
+            lifetimeCollection: lifetimeNetCollection,
+            lifetimePaid: lifetimeNetCollection,
             lifetimeDue: sFacet.lifetimeSummary?.[0]?.totalDue || 0,
-            lifetimeRefund: round2(lifetimeReturnStats.lifetimeRefund || 0),
+            lifetimeRefund,
             pendingSupplierUnits: Number(lifetimeReturnStats.pendingSupplierUnits) || 0,
             lifetimeOrders: sFacet.lifetimeSummary?.[0]?.totalOrders || 0
         };

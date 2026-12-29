@@ -1,5 +1,54 @@
 const { ObjectId } = require('mongodb');
-const { getCollections } = require('../../config/db');
+const { getClient, getCollections } = require('../../config/db');
+const { generatePaymentId } = require('../../utils/idGenerators');
+const { resolveDhakaBusinessDate } = require('../../utils/dateRange');
+
+const roundMoney = (v) => Math.round((Number(v) || 0) * 100) / 100;
+
+const ALLOWED_SUPPLIER_PAYMENT_METHODS = [
+    "Cash",
+    "Bank Transfer",
+    "bKash",
+    "Nagad",
+    "Rocket",
+    "Cheque",
+    "Card",
+    "Others"
+];
+
+const buildSupplierPurchaseOr = (id, supObjId, supName) => {
+    const escapedName = supName ? supName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : "";
+    const exactNameRegex = escapedName ? new RegExp(`^${escapedName}$`, "i") : null;
+    const purchaseOr = [
+        { supplierId: id },
+        { supplierId: supObjId },
+        { "supplier.supplierId": id },
+        { "supplier.supplierId": supObjId }
+    ];
+    if (exactNameRegex) {
+        purchaseOr.push(
+            { supplierName: exactNameRegex },
+            { supplier: exactNameRegex },
+            { "supplier.name": exactNameRegex }
+        );
+    }
+    return purchaseOr;
+};
+
+const computePurchaseDueState = (purchase) => {
+    const existingPaid = roundMoney(Math.max(0, Number(purchase.paidAmount) || 0));
+    const totalCost = roundMoney(Math.max(0, Number(purchase.totalCost) || 0));
+    const existingRefund = roundMoney(Math.max(0, Number(purchase.refundAmount) || 0));
+    const existingCashRefunded = roundMoney(Math.max(0, Number(purchase.cashRefunded) || 0));
+    const computedDue = roundMoney(
+        Math.max(0, Math.max(0, totalCost - existingRefund) - Math.max(0, existingPaid - existingCashRefunded))
+    );
+    const hasExplicitDue = purchase.dueAmount !== undefined && purchase.dueAmount !== null;
+    const currentDue = hasExplicitDue
+        ? roundMoney(Math.max(0, Number(purchase.dueAmount) || 0))
+        : computedDue;
+    return { existingPaid, hasExplicitDue, currentDue };
+};
 
 const getSuppliers = async (req, res) => {
     const { supplierCollection } = getCollections();
@@ -125,7 +174,38 @@ const getSuppliers = async (req, res) => {
                             $group: {
                                 _id: null,
                                 purchasesCount: { $sum: 1 },
-                                distinctProducts: { $addToSet: { $toString: "$productId" } }
+                                distinctProducts: { $addToSet: { $toString: "$productId" } },
+                                totalDue: {
+                                    $sum: {
+                                        $cond: [
+                                            {
+                                                $or: [
+                                                    { $eq: ["$isExchange", true] },
+                                                    { $eq: ["$purchaseType", "exchange"] }
+                                                ]
+                                            },
+                                            0,
+                                            {
+                                                $max: [
+                                                    0,
+                                                    {
+                                                        $toDouble: {
+                                                            $ifNull: [
+                                                                "$dueAmount",
+                                                                {
+                                                                    $subtract: [
+                                                                        { $toDouble: { $ifNull: ["$totalCost", 0] } },
+                                                                        { $toDouble: { $ifNull: ["$paidAmount", { $ifNull: ["$totalCost", 0] }] } }
+                                                                    ]
+                                                                }
+                                                            ]
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        ]
+                                    }
+                                }
                             }
                         }
                     ],
@@ -202,6 +282,7 @@ const getSuppliers = async (req, res) => {
                     totalProducts: { $size: "$uniqueProducts" },
                     totalStock: { $ifNull: ["$pStats.totalStock", 0] },
                     purchasesCount: { $ifNull: ["$purStats.purchasesCount", 0] },
+                    totalDue: { $round: [{ $ifNull: ["$purStats.totalDue", 0] }, 2] },
                     pendingReturnUnits: { $ifNull: ["$retStats.pendingReturnUnits", 0] },
                     pendingReturnValue: { $ifNull: ["$retStats.pendingReturnValue", 0] }
                 }
@@ -588,11 +669,17 @@ const getSupplierDetails = async (req, res) => {
             const extra = Number(pur.extraCost) || 0;
             const cost = pur.totalCost !== undefined ? Number(pur.totalCost) : (sub + ship + extra);
             const paid = pur.paidAmount !== undefined ? Number(pur.paidAmount) : cost;
-            const due = Math.max(0, pur.dueAmount !== undefined ? Number(pur.dueAmount) : (cost - paid));
+            const refund = Number(pur.refundAmount) || 0;
+            const cashRefunded = Number(pur.cashRefunded) || 0;
+            const computedDue = Math.max(0, Math.max(0, cost - refund) - Math.max(0, paid - cashRefunded));
+            const due = Math.max(0, pur.dueAmount !== undefined && pur.dueAmount !== null ? Number(pur.dueAmount) : computedDue);
+            const isEx = pur.isExchange === true || pur.purchaseType === "exchange";
 
             totalInvestment += cost;
             totalPaid += paid;
-            totalDue += due;
+            if (!isEx) {
+                totalDue += due;
+            }
             totalPurchasedUnits += qty;
 
             const pidStr = pur.productId ? String(pur.productId) : "";
@@ -606,6 +693,21 @@ const getSupplierDetails = async (req, res) => {
                 productThumbnail: pidStr ? (productThumbMap.get(pidStr) || "") : ""
             };
         });
+
+        const paymentHistory = [];
+        for (const pur of enrichedPurchases) {
+            const pList = Array.isArray(pur.payments) ? pur.payments : [];
+            for (const pay of pList) {
+                if (!pay || (Number(pay.amount) || 0) <= 0) continue;
+                paymentHistory.push({
+                    ...pay,
+                    purchaseId: pur._id,
+                    invoiceNo: pur.invoiceNo || "",
+                    productName: pur.productName || ""
+                });
+            }
+        }
+        paymentHistory.sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
 
         const pendingReturnUnits = pendingReturns.reduce(
             (sum, r) => sum + Math.max(1, Number(r.pendingQuantity ?? r.quantity) || 1),
@@ -641,6 +743,7 @@ const getSupplierDetails = async (req, res) => {
             },
             pendingReturns,
             returnHistory,
+            paymentHistory,
             products: enrichedProducts,
             purchases: enrichedPurchases
         });
@@ -650,11 +753,200 @@ const getSupplierDetails = async (req, res) => {
     }
 };
 
+const paySupplierDue = async (req, res) => {
+    const { supplierCollection, purchaseCollection } = getCollections();
+
+    try {
+        const id = String(req.params.id || '').trim();
+        if (!ObjectId.isValid(id)) {
+            return res.status(400).send({ success: false, message: "Invalid supplier ID format" });
+        }
+
+        const supObjId = new ObjectId(id);
+        const supplier = await supplierCollection.findOne({ _id: supObjId });
+        if (!supplier) {
+            return res.status(404).send({ success: false, message: "Supplier not found" });
+        }
+
+        const rawAmount = req.body?.amount;
+        const parsedAmount = Number(rawAmount);
+        if (rawAmount === undefined || rawAmount === null || rawAmount === '' || !Number.isFinite(parsedAmount)) {
+            return res.status(400).send({ success: false, message: "A valid payment amount is required" });
+        }
+
+        const amount = roundMoney(parsedAmount);
+        if (amount <= 0) {
+            return res.status(400).send({ success: false, message: "Payment amount must be greater than 0" });
+        }
+
+        const requestedMethod = String(req.body?.paymentMethod || '').trim();
+        let paymentMethod = "Cash";
+        if (requestedMethod) {
+            const matchedMethod = ALLOWED_SUPPLIER_PAYMENT_METHODS.find(
+                (m) => m.toLowerCase() === requestedMethod.toLowerCase()
+            );
+            if (!matchedMethod) {
+                return res.status(400).send({
+                    success: false,
+                    message: `Invalid payment method "${requestedMethod}". Allowed: ${ALLOWED_SUPPLIER_PAYMENT_METHODS.join(", ")}`
+                });
+            }
+            paymentMethod = matchedMethod;
+        }
+
+        const note = String(req.body?.note || '').trim().slice(0, 300) || "Supplier due payment";
+        const paymentDateObj = req.body?.paymentDate
+            ? resolveDhakaBusinessDate(req.body.paymentDate, new Date())
+            : new Date();
+
+        const supName = (supplier.name || "").trim();
+        const purchaseOr = buildSupplierPurchaseOr(id, supObjId, supName);
+
+        const candidatePurchases = await purchaseCollection
+            .find({
+                $and: [
+                    { $or: purchaseOr },
+                    { isExchange: { $ne: true } },
+                    { purchaseType: { $ne: "exchange" } }
+                ]
+            })
+            .sort({ purchaseDate: 1, createdAt: 1, _id: 1 })
+            .toArray();
+
+        const unpaid = [];
+        for (const pur of candidatePurchases) {
+            const dueState = computePurchaseDueState(pur);
+            if (dueState.currentDue > 0) {
+                unpaid.push({ pur, ...dueState });
+            }
+        }
+
+        const totalSupplierDue = roundMoney(unpaid.reduce((s, item) => s + item.currentDue, 0));
+        if (totalSupplierDue <= 0) {
+            return res.status(400).send({ success: false, message: "This supplier has no remaining due balance" });
+        }
+
+        if (amount > totalSupplierDue) {
+            return res.status(400).send({
+                success: false,
+                message: `Payment amount cannot exceed supplier's total remaining due (${totalSupplierDue})`
+            });
+        }
+
+        let remainingToAllocate = amount;
+        const localPaymentIds = new Set();
+        const plannedUpdates = [];
+
+        for (const item of unpaid) {
+            if (remainingToAllocate <= 0) break;
+            const payAmt = roundMoney(Math.min(remainingToAllocate, item.currentDue));
+            if (payAmt <= 0) continue;
+
+            const newPaidAmount = roundMoney(item.existingPaid + payAmt);
+            const newDueAmount = roundMoney(Math.max(0, item.currentDue - payAmt));
+            const newPaymentStatus = newDueAmount === 0 ? "paid" : (newPaidAmount > 0 ? "partial" : "due");
+            const paymentId = await generatePaymentId(localPaymentIds);
+
+            const paymentEntry = {
+                paymentId,
+                type: "supplier_due_payment",
+                method: paymentMethod,
+                amount: payAmt,
+                date: paymentDateObj,
+                note,
+                remainingDue: newDueAmount
+            };
+
+            const filter = item.hasExplicitDue
+                ? { _id: item.pur._id, dueAmount: { $gte: payAmt - 0.005 } }
+                : { _id: item.pur._id, $or: [{ dueAmount: { $exists: false } }, { dueAmount: null }] };
+
+            const setPayload = {
+                paidAmount: newPaidAmount,
+                dueAmount: newDueAmount,
+                paymentStatus: newPaymentStatus,
+                updatedAt: new Date(),
+                ...(!item.pur.paymentMethod ? { paymentMethod } : {})
+            };
+
+            const updateOp = Array.isArray(item.pur.payments)
+                ? { $set: setPayload, $push: { payments: paymentEntry } }
+                : { $set: { ...setPayload, payments: [paymentEntry] } };
+
+            plannedUpdates.push({
+                purchaseId: item.pur._id,
+                invoiceNo: item.pur.invoiceNo || "",
+                productName: item.pur.productName || "",
+                filter,
+                updateOp,
+                paymentEntry,
+                paidApplied: payAmt,
+                remainingDue: newDueAmount
+            });
+
+            remainingToAllocate = roundMoney(Math.max(0, remainingToAllocate - payAmt));
+        }
+
+        const updatedPurchases = [];
+        const session = getClient().startSession();
+        try {
+            await session.withTransaction(async () => {
+                for (const plan of plannedUpdates) {
+                    const updatedResult = await purchaseCollection.findOneAndUpdate(
+                        plan.filter,
+                        plan.updateOp,
+                        { returnDocument: "after", session }
+                    );
+                    const updatedDoc = updatedResult && (updatedResult._id ? updatedResult : updatedResult.value);
+                    if (!updatedDoc) {
+                        const conflictErr = new Error("Due balance changed concurrently. Please refresh and try again.");
+                        conflictErr.statusCode = 409;
+                        throw conflictErr;
+                    }
+                    updatedPurchases.push(updatedDoc);
+                }
+            });
+        } finally {
+            await session.endSession();
+        }
+
+        const allocations = plannedUpdates.map((p) => ({
+            purchaseId: p.purchaseId,
+            invoiceNo: p.invoiceNo,
+            productName: p.productName,
+            amountPaid: p.paidApplied,
+            remainingDue: p.remainingDue,
+            paymentId: p.paymentEntry.paymentId
+        }));
+
+        const remainingSupplierDue = roundMoney(Math.max(0, totalSupplierDue - amount));
+
+        res.send({
+            success: true,
+            message: remainingSupplierDue === 0
+                ? "Supplier due settled in full"
+                : `Paid ${amount} across ${allocations.length} invoice(s)`,
+            totalPaid: amount,
+            remainingSupplierDue,
+            paymentMethod,
+            allocations,
+            updatedPurchases
+        });
+    } catch (err) {
+        if (err.statusCode === 409) {
+            return res.status(409).send({ success: false, message: err.message });
+        }
+        console.error("Error paying supplier due:", err);
+        res.status(500).send({ success: false, message: "Failed to record supplier due payment" });
+    }
+};
+
 module.exports = {
     getSuppliers,
     getSupplierNames,
     getSupplierDetails,
     createSupplier,
     updateSupplier,
-    deleteSupplier
+    deleteSupplier,
+    paySupplierDue
 };

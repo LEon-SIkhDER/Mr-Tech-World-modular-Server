@@ -11,6 +11,19 @@ const {
     buildDhakaDateRange
 } = require('../../utils/dateRange');
 
+const roundMoney = (v) => Math.round((Number(v) || 0) * 100) / 100;
+
+const ALLOWED_PURCHASE_PAYMENT_METHODS = [
+    "Cash",
+    "Bank Transfer",
+    "bKash",
+    "Nagad",
+    "Rocket",
+    "Cheque",
+    "Card",
+    "Others"
+];
+
 const getPurchases = async (req, res) => {
     const { purchaseCollection } = getCollections();
 
@@ -1637,10 +1650,149 @@ const updatePurchase = async (req, res) => {
     }
 };
 
+const payPurchaseDue = async (req, res) => {
+    const { purchaseCollection } = getCollections();
+
+    try {
+        const id = String(req.params.id || '').trim();
+        if (!id) {
+            return res.status(400).send({ success: false, message: "Purchase ID is required" });
+        }
+
+        const rawAmount = req.body?.amount;
+        const parsedAmount = Number(rawAmount);
+        if (rawAmount === undefined || rawAmount === null || rawAmount === '' || !Number.isFinite(parsedAmount)) {
+            return res.status(400).send({ success: false, message: "A valid payment amount is required" });
+        }
+
+        const amount = roundMoney(parsedAmount);
+        if (amount <= 0) {
+            return res.status(400).send({ success: false, message: "Payment amount must be greater than 0" });
+        }
+
+        const requestedMethod = String(req.body?.paymentMethod || '').trim();
+        let paymentMethod = "Cash";
+        if (requestedMethod) {
+            const matchedMethod = ALLOWED_PURCHASE_PAYMENT_METHODS.find(
+                (m) => m.toLowerCase() === requestedMethod.toLowerCase()
+            );
+            if (!matchedMethod) {
+                return res.status(400).send({
+                    success: false,
+                    message: `Invalid payment method "${requestedMethod}". Allowed: ${ALLOWED_PURCHASE_PAYMENT_METHODS.join(", ")}`
+                });
+            }
+            paymentMethod = matchedMethod;
+        }
+
+        const note = String(req.body?.note || '').trim().slice(0, 300) || "Supplier due payment";
+        const paymentDateObj = req.body?.paymentDate
+            ? resolveDhakaBusinessDate(req.body.paymentDate, new Date())
+            : new Date();
+
+        const query = ObjectId.isValid(id)
+            ? { $or: [{ _id: new ObjectId(id) }, { invoiceNo: id }] }
+            : { invoiceNo: id };
+
+        const purchase = await purchaseCollection.findOne(query);
+        if (!purchase) {
+            return res.status(404).send({ success: false, message: "Purchase record not found" });
+        }
+
+        if (purchase.isExchange === true || purchase.purchaseType === "exchange") {
+            return res.status(400).send({
+                success: false,
+                message: "Exchange purchases do not support supplier due payments."
+            });
+        }
+
+        const existingPaid = roundMoney(Math.max(0, Number(purchase.paidAmount) || 0));
+        const totalCost = roundMoney(Math.max(0, Number(purchase.totalCost) || 0));
+        const existingRefund = roundMoney(Math.max(0, Number(purchase.refundAmount) || 0));
+        const existingCashRefunded = roundMoney(Math.max(0, Number(purchase.cashRefunded) || 0));
+        const computedDue = roundMoney(
+            Math.max(0, Math.max(0, totalCost - existingRefund) - Math.max(0, existingPaid - existingCashRefunded))
+        );
+        const hasExplicitDue = purchase.dueAmount !== undefined && purchase.dueAmount !== null;
+        const currentDue = hasExplicitDue
+            ? roundMoney(Math.max(0, Number(purchase.dueAmount) || 0))
+            : computedDue;
+
+        if (currentDue <= 0) {
+            return res.status(400).send({ success: false, message: "This purchase has no remaining due balance" });
+        }
+
+        if (amount > currentDue) {
+            return res.status(400).send({
+                success: false,
+                message: `Payment amount cannot exceed remaining due balance (${currentDue})`
+            });
+        }
+
+        const newPaidAmount = roundMoney(existingPaid + amount);
+        const newDueAmount = roundMoney(Math.max(0, currentDue - amount));
+        const newPaymentStatus = newDueAmount === 0 ? "paid" : (newPaidAmount > 0 ? "partial" : "due");
+
+        const paymentId = await generatePaymentId();
+        const paymentEntry = {
+            paymentId,
+            type: "supplier_due_payment",
+            method: paymentMethod,
+            amount,
+            date: paymentDateObj,
+            note,
+            remainingDue: newDueAmount
+        };
+
+        const filter = hasExplicitDue
+            ? { _id: purchase._id, dueAmount: { $gte: amount - 0.005 } }
+            : { _id: purchase._id, $or: [{ dueAmount: { $exists: false } }, { dueAmount: null }] };
+
+        const setPayload = {
+            paidAmount: newPaidAmount,
+            dueAmount: newDueAmount,
+            paymentStatus: newPaymentStatus,
+            updatedAt: new Date(),
+            ...(!purchase.paymentMethod ? { paymentMethod } : {})
+        };
+
+        const updateOp = Array.isArray(purchase.payments)
+            ? { $set: setPayload, $push: { payments: paymentEntry } }
+            : { $set: { ...setPayload, payments: [paymentEntry] } };
+
+        const updatedResult = await purchaseCollection.findOneAndUpdate(
+            filter,
+            updateOp,
+            { returnDocument: "after" }
+        );
+
+        const updatedPurchase = updatedResult && (updatedResult._id ? updatedResult : updatedResult.value);
+        if (!updatedPurchase) {
+            return res.status(409).send({
+                success: false,
+                message: "Due balance changed concurrently. Please refresh and try again."
+            });
+        }
+
+        res.send({
+            success: true,
+            message: newDueAmount === 0
+                ? "Purchase due settled in full"
+                : `Paid ${amount} successfully`,
+            purchase: updatedPurchase,
+            payment: paymentEntry
+        });
+    } catch (err) {
+        console.error("Error paying purchase due:", err);
+        res.status(500).send({ success: false, message: "Failed to record supplier due payment" });
+    }
+};
+
 module.exports = {
     getPurchases,
     getPurchaseById,
     deletePurchase,
     createPurchase,
-    updatePurchase
+    updatePurchase,
+    payPurchaseDue
 };

@@ -5,7 +5,8 @@ const {
     getSupplierDetails,
     createSupplier,
     updateSupplier,
-    deleteSupplier
+    deleteSupplier,
+    paySupplierDue
 } = require('./suppliers.controller');
 
 const router = express.Router();
@@ -17,5 +18,7 @@ router.get("/suppliers/:id", getSupplierDetails);
 router.post("/supplier", createSupplier);
 router.put("/supplier/:id", updateSupplier);
 router.delete("/supplier/:id", deleteSupplier);
+router.post("/supplier/:id/pay-due", paySupplierDue);
+router.post("/suppliers/:id/pay-due", paySupplierDue);
 
 module.exports = router;

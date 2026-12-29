@@ -71,8 +71,32 @@ async function generateReturnNo(localExistingIds = new Set()) {
     }
 }
 
+// Helper to generate a collision-free 5-character cryptographic alphanumeric Voucher No (e.g. SPAY-7K9PX)
+async function generateVoucherNo(localExistingIds = new Set()) {
+    const { supplierPaymentCollection } = getCollections();
+    const chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    while (true) {
+        let code = '';
+        for (let i = 0; i < 5; i++) {
+            code += chars[crypto.randomInt(0, chars.length)];
+        }
+        const candidateId = `SPAY-${code}`;
+        if (localExistingIds.has(candidateId)) continue;
+
+        const existing = await supplierPaymentCollection.findOne(
+            { voucherNo: candidateId },
+            { projection: { _id: 1 } }
+        );
+        if (!existing) {
+            localExistingIds.add(candidateId);
+            return candidateId;
+        }
+    }
+}
+
 module.exports = {
     generateVariantId,
     generatePaymentId,
-    generateReturnNo
+    generateReturnNo,
+    generateVoucherNo
 };

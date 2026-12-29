@@ -6,6 +6,7 @@ function ensureIndexes({
     returnCollection,
     damagedItemCollection,
     supplierCollection,
+    supplierPaymentCollection,
     salesCollection,
     signupTokenCollection
 }) {
@@ -40,6 +41,16 @@ function ensureIndexes({
     // Supplier & Purchase indexes for fast relational lookup, purchase linking, and sort
     supplierCollection.createIndex({ createdAt: -1 }).catch(() => { });
     supplierCollection.createIndex({ name: 1 }).catch(() => { });
+    if (supplierPaymentCollection) {
+        supplierPaymentCollection.createIndex({ voucherNo: 1 }, { unique: true }).catch(err => console.error("Error creating supplierPayments voucherNo index:", err));
+        supplierPaymentCollection.createIndex({ supplierId: 1, paymentDate: -1 }).catch(() => { });
+        supplierPaymentCollection.createIndex({ supplierName: 1, paymentDate: -1 }).catch(() => { });
+        supplierPaymentCollection.createIndex({ paymentDate: -1 }).catch(() => { });
+        supplierPaymentCollection.createIndex({ createdAt: -1 }).catch(() => { });
+        supplierPaymentCollection.createIndex({ paymentMethod: 1 }).catch(() => { });
+        supplierPaymentCollection.createIndex({ type: 1 }).catch(() => { });
+        supplierPaymentCollection.createIndex({ "allocations.purchaseId": 1 }).catch(() => { });
+    }
     purchaseCollection.createIndex({ supplierId: 1 }).catch(() => { });
     purchaseCollection.createIndex({ createdAt: -1 }).catch(() => { });
     purchaseCollection.createIndex({ purchaseDate: -1 }).catch(() => { });

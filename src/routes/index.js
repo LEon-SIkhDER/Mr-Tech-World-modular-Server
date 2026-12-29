@@ -6,6 +6,7 @@ const categoriesRoutes = require('../modules/categories/categories.routes');
 const productsRoutes = require('../modules/products/products.routes');
 const purchasesRoutes = require('../modules/purchases/purchases.routes');
 const suppliersRoutes = require('../modules/suppliers/suppliers.routes');
+const supplierPaymentsRoutes = require('../modules/supplierPayments/supplierPayments.routes');
 const exchangesRoutes = require('../modules/exchanges/exchanges.routes');
 const usersRoutes = require('../modules/users/users.routes');
 
@@ -18,6 +19,7 @@ router.use("/", categoriesRoutes);
 router.use("/", productsRoutes);
 router.use("/", purchasesRoutes);
 router.use("/", suppliersRoutes);
+router.use("/", supplierPaymentsRoutes);
 router.use("/", exchangesRoutes);
 router.use("/", usersRoutes);
 

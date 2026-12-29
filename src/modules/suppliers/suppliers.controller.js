@@ -1,7 +1,8 @@
 const { ObjectId } = require('mongodb');
 const { getClient, getCollections } = require('../../config/db');
-const { generatePaymentId } = require('../../utils/idGenerators');
+const { generatePaymentId, generateVoucherNo } = require('../../utils/idGenerators');
 const { resolveDhakaBusinessDate } = require('../../utils/dateRange');
+const { normalizePaidBy } = require('../supplierPayments/supplierPayments.controller');
 
 const roundMoney = (v) => Math.round((Number(v) || 0) * 100) / 100;
 
@@ -347,7 +348,7 @@ const createSupplier = async (req, res) => {
 };
 
 const updateSupplier = async (req, res) => {
-    const { purchaseCollection, supplierCollection } = getCollections();
+    const { purchaseCollection, supplierCollection, supplierPaymentCollection } = getCollections();
 
     try {
         const { id } = req.params;
@@ -384,10 +385,16 @@ const updateSupplier = async (req, res) => {
 
         // * if supplier name changed, sync purchase records referencing this supplier!!!!!!!!!!!!!!!!!!!!!!!
         if (existingSupplier.name && existingSupplier.name !== trimmedName) {
-            await purchaseCollection.updateMany(
-                { $or: [{ supplierId: id }, { supplierId: new ObjectId(id) }, { supplier: existingSupplier.name }] },
-                { $set: { supplier: trimmedName, supplierName: trimmedName } }
-            ).catch(err => console.error("Error syncing purchase supplier references:", err));
+            await Promise.all([
+                purchaseCollection.updateMany(
+                    { $or: [{ supplierId: id }, { supplierId: new ObjectId(id) }, { supplier: existingSupplier.name }] },
+                    { $set: { supplier: trimmedName, supplierName: trimmedName } }
+                ).catch(err => console.error("Error syncing purchase supplier references:", err)),
+                supplierPaymentCollection.updateMany(
+                    { $or: [{ supplierId: id }, { supplierId: new ObjectId(id) }, { supplierName: existingSupplier.name }] },
+                    { $set: { supplierName: trimmedName } }
+                ).catch(err => console.error("Error syncing supplier payment references:", err))
+            ]);
         }
 
         res.send(result);
@@ -463,7 +470,8 @@ const getSupplierDetails = async (req, res) => {
         supplierCollection,
         productCollection,
         purchaseCollection,
-        returnCollection
+        returnCollection,
+        supplierPaymentCollection
     } = getCollections();
 
     try {
@@ -517,10 +525,19 @@ const getSupplierDetails = async (req, res) => {
             returnOr.push({ supplierName: exactNameRegex });
         }
 
-        const [purchases, directProducts, supplierReturns] = await Promise.all([
+        const supplierPaymentOr = [
+            { supplierId: id },
+            { supplierId: supObjId }
+        ];
+        if (exactNameRegex) {
+            supplierPaymentOr.push({ supplierName: exactNameRegex });
+        }
+
+        const [purchases, directProducts, supplierReturns, storedVouchers] = await Promise.all([
             purchaseCollection.find({ $or: purchaseOr }).sort({ createdAt: -1 }).toArray(),
             productCollection.find({ $or: productOr, status: { $ne: "deleted" } }).sort({ createdAt: -1 }).toArray(),
-            returnCollection.find({ $or: returnOr }).sort({ createdAt: -1 }).toArray()
+            returnCollection.find({ $or: returnOr }).sort({ createdAt: -1 }).toArray(),
+            supplierPaymentCollection.find({ $or: supplierPaymentOr }).sort({ paymentDate: -1, createdAt: -1 }).toArray()
         ]);
 
         // Also fetch any products referenced by purchases that were not already in directProducts
@@ -694,20 +711,57 @@ const getSupplierDetails = async (req, res) => {
             };
         });
 
-        const paymentHistory = [];
+        const coveredVoucherNos = new Set();
+        const coveredPaymentIds = new Set();
+        for (const v of storedVouchers) {
+            if (v?.voucherNo) coveredVoucherNos.add(String(v.voucherNo));
+            for (const alloc of (Array.isArray(v?.allocations) ? v.allocations : [])) {
+                if (alloc?.paymentId) coveredPaymentIds.add(String(alloc.paymentId));
+            }
+        }
+
+        const legacyEntries = [];
         for (const pur of enrichedPurchases) {
+            if (pur.isExchange === true || pur.purchaseType === "exchange") continue;
             const pList = Array.isArray(pur.payments) ? pur.payments : [];
             for (const pay of pList) {
                 if (!pay || (Number(pay.amount) || 0) <= 0) continue;
-                paymentHistory.push({
-                    ...pay,
-                    purchaseId: pur._id,
-                    invoiceNo: pur.invoiceNo || "",
-                    productName: pur.productName || ""
+                const vNo = pay.voucherNo ? String(pay.voucherNo) : '';
+                const pId = pay.paymentId ? String(pay.paymentId) : '';
+                if ((vNo && coveredVoucherNos.has(vNo)) || (pId && coveredPaymentIds.has(pId))) {
+                    continue;
+                }
+                legacyEntries.push({
+                    _id: `legacy-${pur._id}-${pId || legacyEntries.length}`,
+                    isLegacy: true,
+                    voucherNo: vNo || pId || `PAY-${legacyEntries.length + 1}`,
+                    type: pay.type === "supplier_due_payment" ? "due_payment_single" : "initial_purchase_payment",
+                    supplierId: pur.supplierId || supObjId,
+                    supplierName: supplier.name || pur.supplierName || "",
+                    supplierPhone: supplier.phone || "",
+                    totalAmount: roundMoney(Number(pay.amount) || 0),
+                    paymentMethod: pay.method || "Cash",
+                    paymentDate: pay.date || pur.purchaseDate || pur.createdAt,
+                    note: pay.note || "",
+                    paidBy: { id: null, name: pay.paidBy || "Legacy", email: "" },
+                    allocations: [
+                        {
+                            purchaseId: pur._id,
+                            invoiceNo: pur.invoiceNo || "",
+                            productName: pur.productName || "",
+                            paymentId: pId,
+                            amountPaid: roundMoney(Number(pay.amount) || 0),
+                            dueAfter: pay.remainingDue !== undefined && pay.remainingDue !== null ? roundMoney(Number(pay.remainingDue)) : null
+                        }
+                    ],
+                    createdAt: pay.date || pur.createdAt
                 });
             }
         }
-        paymentHistory.sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
+
+        const paymentHistory = [...storedVouchers, ...legacyEntries].sort(
+            (a, b) => new Date(b.paymentDate || b.createdAt || 0) - new Date(a.paymentDate || a.createdAt || 0)
+        );
 
         const pendingReturnUnits = pendingReturns.reduce(
             (sum, r) => sum + Math.max(1, Number(r.pendingQuantity ?? r.quantity) || 1),
@@ -754,7 +808,7 @@ const getSupplierDetails = async (req, res) => {
 };
 
 const paySupplierDue = async (req, res) => {
-    const { supplierCollection, purchaseCollection } = getCollections();
+    const { supplierCollection, purchaseCollection, supplierPaymentCollection } = getCollections();
 
     try {
         const id = String(req.params.id || '').trim();
@@ -795,9 +849,11 @@ const paySupplierDue = async (req, res) => {
         }
 
         const note = String(req.body?.note || '').trim().slice(0, 300) || "Supplier due payment";
+        const paidBy = normalizePaidBy(req.body?.paidBy);
+        const now = new Date();
         const paymentDateObj = req.body?.paymentDate
-            ? resolveDhakaBusinessDate(req.body.paymentDate, new Date())
-            : new Date();
+            ? resolveDhakaBusinessDate(req.body.paymentDate, now)
+            : now;
 
         const supName = (supplier.name || "").trim();
         const purchaseOr = buildSupplierPurchaseOr(id, supObjId, supName);
@@ -836,6 +892,7 @@ const paySupplierDue = async (req, res) => {
         let remainingToAllocate = amount;
         const localPaymentIds = new Set();
         const plannedUpdates = [];
+        const voucherNo = await generateVoucherNo();
 
         for (const item of unpaid) {
             if (remainingToAllocate <= 0) break;
@@ -849,12 +906,14 @@ const paySupplierDue = async (req, res) => {
 
             const paymentEntry = {
                 paymentId,
+                voucherNo,
                 type: "supplier_due_payment",
                 method: paymentMethod,
                 amount: payAmt,
                 date: paymentDateObj,
                 note,
-                remainingDue: newDueAmount
+                remainingDue: newDueAmount,
+                paidBy: paidBy.name
             };
 
             const filter = item.hasExplicitDue
@@ -865,7 +924,7 @@ const paySupplierDue = async (req, res) => {
                 paidAmount: newPaidAmount,
                 dueAmount: newDueAmount,
                 paymentStatus: newPaymentStatus,
-                updatedAt: new Date(),
+                updatedAt: now,
                 ...(!item.pur.paymentMethod ? { paymentMethod } : {})
             };
 
@@ -881,11 +940,49 @@ const paySupplierDue = async (req, res) => {
                 updateOp,
                 paymentEntry,
                 paidApplied: payAmt,
+                dueBefore: item.currentDue,
                 remainingDue: newDueAmount
             });
 
             remainingToAllocate = roundMoney(Math.max(0, remainingToAllocate - payAmt));
         }
+
+        const allocations = plannedUpdates.map((p) => ({
+            purchaseId: p.purchaseId,
+            invoiceNo: p.invoiceNo,
+            productName: p.productName,
+            paymentId: p.paymentEntry.paymentId,
+            amountPaid: p.paidApplied,
+            dueBefore: p.dueBefore,
+            dueAfter: p.remainingDue
+        }));
+
+        const remainingSupplierDue = roundMoney(Math.max(0, totalSupplierDue - amount));
+        const voucherDoc = {
+            voucherNo,
+            type: plannedUpdates.length > 1 ? "due_payment_fifo" : "due_payment_single",
+            supplierId: supObjId,
+            supplierName: supName || supplier.name || "Wholesale Vendor",
+            supplierPhone: supplier.phone || "",
+            totalAmount: amount,
+            paymentMethod,
+            paymentDate: paymentDateObj,
+            note,
+            supplierDueBefore: totalSupplierDue,
+            supplierDueAfter: remainingSupplierDue,
+            paidBy,
+            allocations: allocations.map(({ purchaseId, invoiceNo, productName, paymentId, amountPaid, dueBefore, dueAfter }) => ({
+                purchaseId,
+                invoiceNo,
+                productName,
+                paymentId,
+                amountPaid,
+                dueBefore,
+                dueAfter
+            })),
+            createdAt: now,
+            updatedAt: now
+        };
 
         const updatedPurchases = [];
         const session = getClient().startSession();
@@ -905,27 +1002,19 @@ const paySupplierDue = async (req, res) => {
                     }
                     updatedPurchases.push(updatedDoc);
                 }
+                await supplierPaymentCollection.insertOne(voucherDoc, { session });
             });
         } finally {
             await session.endSession();
         }
-
-        const allocations = plannedUpdates.map((p) => ({
-            purchaseId: p.purchaseId,
-            invoiceNo: p.invoiceNo,
-            productName: p.productName,
-            amountPaid: p.paidApplied,
-            remainingDue: p.remainingDue,
-            paymentId: p.paymentEntry.paymentId
-        }));
-
-        const remainingSupplierDue = roundMoney(Math.max(0, totalSupplierDue - amount));
 
         res.send({
             success: true,
             message: remainingSupplierDue === 0
                 ? "Supplier due settled in full"
                 : `Paid ${amount} across ${allocations.length} invoice(s)`,
+            voucherNo,
+            voucher: voucherDoc,
             totalPaid: amount,
             remainingSupplierDue,
             paymentMethod,

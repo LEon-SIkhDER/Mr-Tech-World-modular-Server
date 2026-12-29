@@ -1,6 +1,7 @@
 const { ObjectId } = require('mongodb');
-const { getCollections } = require('../../config/db');
-const { generateVariantId, generatePaymentId } = require('../../utils/idGenerators');
+const { getClient, getCollections } = require('../../config/db');
+const { generateVariantId, generatePaymentId, generateVoucherNo } = require('../../utils/idGenerators');
+const { normalizePaidBy } = require('../supplierPayments/supplierPayments.controller');
 const {
     calcPurchaseExtraPool,
     allocateExtraAcrossVariants,
@@ -477,10 +478,14 @@ const deletePurchase = async (req, res) => {
 };
 
 const createPurchase = async (req, res) => {
-    const { productCollection, purchaseCollection } = getCollections();
+    const { productCollection, purchaseCollection, supplierPaymentCollection } = getCollections();
 
     try {
         const data = req.body;
+        const paidBy = normalizePaidBy(data?.paidBy);
+        if (data && 'paidBy' in data) {
+            delete data.paidBy;
+        }
         const now = new Date();
         data.createdAt = now;
         data.updatedAt = now;
@@ -622,12 +627,16 @@ const createPurchase = async (req, res) => {
                 }
             ] : []);
 
+        const isWholesaleInitialVoucher = !data.isExchange && purchaseType !== "exchange" && paidAmount > 0;
+        const initialVoucherNo = isWholesaleInitialVoucher ? await generateVoucherNo() : null;
+
         const payments = await Promise.all(
             rawPayments.map(async (p) => {
                 const paymentId = p.paymentId || await generatePaymentId(localPaymentIds);
                 localPaymentIds.add(paymentId);
                 return {
                     paymentId,
+                    ...(initialVoucherNo ? { voucherNo: initialVoucherNo, type: "initial_purchase_payment", remainingDue: dueAmount } : {}),
                     amount: Number(p.amount) || 0,
                     method: p.method || paymentMethod,
                     date: p.date ? resolveDhakaBusinessDate(p.date, purchaseDateObj) : purchaseDateObj,
@@ -646,6 +655,43 @@ const createPurchase = async (req, res) => {
         data.returnStatus = data.returnStatus || "none";
         data.refundAmount = Number(data.refundAmount) || 0;
         data.returns = Array.isArray(data.returns) ? data.returns : [];
+
+        // Compute prior supplier due before inserting this purchase (for voucher audit)
+        let prevSupplierDue = 0;
+        if (isWholesaleInitialVoucher && (supplierId || supplierName)) {
+            const supOr = [];
+            if (supplierId) {
+                supOr.push({ supplierId }, { supplierId: supplierId.toString() }, { "supplier.supplierId": supplierId }, { "supplier.supplierId": supplierId.toString() });
+            }
+            if (supplierName) {
+                const escapedSup = supplierName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const supRegex = new RegExp(`^${escapedSup}$`, 'i');
+                supOr.push({ supplierName: supRegex }, { supplier: supRegex }, { "supplier.name": supRegex });
+            }
+            const priorPurchases = await purchaseCollection
+                .find(
+                    {
+                        $and: [
+                            { $or: supOr },
+                            { isExchange: { $ne: true } },
+                            { purchaseType: { $ne: "exchange" } }
+                        ]
+                    },
+                    { projection: { totalCost: 1, paidAmount: 1, dueAmount: 1, refundAmount: 1, cashRefunded: 1 } }
+                )
+                .toArray();
+            for (const pp of priorPurchases) {
+                const pCost = roundMoney(Math.max(0, Number(pp.totalCost) || 0));
+                const pPaid = roundMoney(Math.max(0, Number(pp.paidAmount) || 0));
+                const pRef = roundMoney(Math.max(0, Number(pp.refundAmount) || 0));
+                const pCashRef = roundMoney(Math.max(0, Number(pp.cashRefunded) || 0));
+                const pComputed = roundMoney(Math.max(0, Math.max(0, pCost - pRef) - Math.max(0, pPaid - pCashRef)));
+                const pDue = pp.dueAmount !== undefined && pp.dueAmount !== null
+                    ? roundMoney(Math.max(0, Number(pp.dueAmount) || 0))
+                    : pComputed;
+                prevSupplierDue = roundMoney(prevSupplierDue + pDue);
+            }
+        }
 
         // ⚡ SPEED OPTIMIZATION 1: PARALLEL EXECUTION & SPEED OPTIMIZATION 2: LIGHTWEIGHT PROJECTION
         // Runs insertOne AND findOne at the exact same moment; only fetches lightweight fields!
@@ -807,7 +853,42 @@ const createPurchase = async (req, res) => {
             });
         }
 
-        res.send(result);
+        if (isWholesaleInitialVoucher && initialVoucherNo && result?.insertedId) {
+            const supplierDueBefore = roundMoney(prevSupplierDue + totalCost);
+            const supplierDueAfter = roundMoney(prevSupplierDue + dueAmount);
+            await supplierPaymentCollection.insertOne({
+                voucherNo: initialVoucherNo,
+                type: "initial_purchase_payment",
+                supplierId: supplierId || null,
+                supplierName,
+                supplierPhone,
+                totalAmount: roundMoney(paidAmount),
+                paymentMethod,
+                paymentDate: purchaseDateObj,
+                note: (data.paymentNote || payments[0]?.note || "Initial payment upon purchase").trim().slice(0, 300),
+                supplierDueBefore,
+                supplierDueAfter,
+                paidBy,
+                allocations: [
+                    {
+                        purchaseId: result.insertedId,
+                        invoiceNo: data.invoiceNo || "",
+                        productName: data.productName || "",
+                        paymentId: payments[0]?.paymentId || "",
+                        amountPaid: roundMoney(paidAmount),
+                        dueBefore: roundMoney(totalCost),
+                        dueAfter: roundMoney(dueAmount)
+                    }
+                ],
+                createdAt: now,
+                updatedAt: now
+            });
+        }
+
+        res.send({
+            ...result,
+            ...(initialVoucherNo ? { voucherNo: initialVoucherNo } : {})
+        });
     } catch (err) {
         console.error("Error creating purchase:", err);
         res.status(500).send({ message: "Failed to create purchase" });
@@ -1651,7 +1732,7 @@ const updatePurchase = async (req, res) => {
 };
 
 const payPurchaseDue = async (req, res) => {
-    const { purchaseCollection } = getCollections();
+    const { purchaseCollection, supplierCollection, supplierPaymentCollection } = getCollections();
 
     try {
         const id = String(req.params.id || '').trim();
@@ -1686,9 +1767,11 @@ const payPurchaseDue = async (req, res) => {
         }
 
         const note = String(req.body?.note || '').trim().slice(0, 300) || "Supplier due payment";
+        const paidBy = normalizePaidBy(req.body?.paidBy);
+        const now = new Date();
         const paymentDateObj = req.body?.paymentDate
-            ? resolveDhakaBusinessDate(req.body.paymentDate, new Date())
-            : new Date();
+            ? resolveDhakaBusinessDate(req.body.paymentDate, now)
+            : now;
 
         const query = ObjectId.isValid(id)
             ? { $or: [{ _id: new ObjectId(id) }, { invoiceNo: id }] }
@@ -1733,15 +1816,117 @@ const payPurchaseDue = async (req, res) => {
         const newDueAmount = roundMoney(Math.max(0, currentDue - amount));
         const newPaymentStatus = newDueAmount === 0 ? "paid" : (newPaidAmount > 0 ? "partial" : "due");
 
-        const paymentId = await generatePaymentId();
+        const [paymentId, voucherNo] = await Promise.all([
+            generatePaymentId(),
+            generateVoucherNo()
+        ]);
+
         const paymentEntry = {
             paymentId,
+            voucherNo,
             type: "supplier_due_payment",
             method: paymentMethod,
             amount,
             date: paymentDateObj,
             note,
-            remainingDue: newDueAmount
+            remainingDue: newDueAmount,
+            paidBy: paidBy.name
+        };
+
+        // Compute supplier metadata & total supplier due before payment
+        const supRawId = purchase.supplierId || purchase.supplier?.supplierId || null;
+        const supObjId = supRawId && ObjectId.isValid(supRawId) ? new ObjectId(supRawId) : null;
+        const supName = String(
+            purchase.supplierName ||
+            purchase.supplier?.name ||
+            (typeof purchase.supplier === "string" ? purchase.supplier : "") ||
+            "Wholesale Vendor"
+        ).trim();
+        let supplierPhone = String(purchase.supplier?.phone || "").trim();
+
+        let supplierDoc = null;
+        if (supObjId) {
+            supplierDoc = await supplierCollection.findOne(
+                { _id: supObjId },
+                { projection: { name: 1, phone: 1 } }
+            );
+            if (supplierDoc?.phone && !supplierPhone) {
+                supplierPhone = String(supplierDoc.phone).trim();
+            }
+        }
+
+        const supOr = [];
+        if (supObjId) {
+            supOr.push(
+                { supplierId: supObjId },
+                { supplierId: supObjId.toString() },
+                { "supplier.supplierId": supObjId },
+                { "supplier.supplierId": supObjId.toString() }
+            );
+        }
+        if (supName) {
+            const escaped = supName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const supRegex = new RegExp(`^${escaped}$`, 'i');
+            supOr.push({ supplierName: supRegex }, { supplier: supRegex }, { "supplier.name": supRegex });
+        }
+
+        let supplierDueBefore = currentDue;
+        if (supOr.length > 0) {
+            const supPurchases = await purchaseCollection
+                .find(
+                    {
+                        $and: [
+                            { $or: supOr },
+                            { isExchange: { $ne: true } },
+                            { purchaseType: { $ne: "exchange" } }
+                        ]
+                    },
+                    { projection: { totalCost: 1, paidAmount: 1, dueAmount: 1, refundAmount: 1, cashRefunded: 1 } }
+                )
+                .toArray();
+            const summed = supPurchases.reduce((sum, pp) => {
+                const pCost = roundMoney(Math.max(0, Number(pp.totalCost) || 0));
+                const pPaid = roundMoney(Math.max(0, Number(pp.paidAmount) || 0));
+                const pRef = roundMoney(Math.max(0, Number(pp.refundAmount) || 0));
+                const pCashRef = roundMoney(Math.max(0, Number(pp.cashRefunded) || 0));
+                const pComp = roundMoney(Math.max(0, Math.max(0, pCost - pRef) - Math.max(0, pPaid - pCashRef)));
+                const pDue = pp.dueAmount !== undefined && pp.dueAmount !== null
+                    ? roundMoney(Math.max(0, Number(pp.dueAmount) || 0))
+                    : pComp;
+                return roundMoney(sum + pDue);
+            }, 0);
+            if (summed >= currentDue) {
+                supplierDueBefore = summed;
+            }
+        }
+        const supplierDueAfter = roundMoney(Math.max(0, supplierDueBefore - amount));
+
+        const voucherDoc = {
+            voucherNo,
+            type: "due_payment_single",
+            supplierId: supObjId || null,
+            supplierName: supplierDoc?.name || supName,
+            supplierPhone,
+            totalAmount: amount,
+            paymentMethod,
+            paymentDate: paymentDateObj,
+            note,
+            supplierDueBefore,
+            supplierDueAfter,
+            paidBy,
+            allocations: [
+                {
+                    purchaseId: purchase._id,
+                    invoiceNo: purchase.invoiceNo || "",
+                    productName: purchase.productName || "",
+                    paymentId,
+                    amountPaid: amount,
+                    dueBefore: currentDue,
+                    dueAfter: newDueAmount
+                }
+            ],
+            createdAt: now,
+            updatedAt: now
         };
 
         const filter = hasExplicitDue
@@ -1752,7 +1937,7 @@ const payPurchaseDue = async (req, res) => {
             paidAmount: newPaidAmount,
             dueAmount: newDueAmount,
             paymentStatus: newPaymentStatus,
-            updatedAt: new Date(),
+            updatedAt: now,
             ...(!purchase.paymentMethod ? { paymentMethod } : {})
         };
 
@@ -1760,18 +1945,25 @@ const payPurchaseDue = async (req, res) => {
             ? { $set: setPayload, $push: { payments: paymentEntry } }
             : { $set: { ...setPayload, payments: [paymentEntry] } };
 
-        const updatedResult = await purchaseCollection.findOneAndUpdate(
-            filter,
-            updateOp,
-            { returnDocument: "after" }
-        );
-
-        const updatedPurchase = updatedResult && (updatedResult._id ? updatedResult : updatedResult.value);
-        if (!updatedPurchase) {
-            return res.status(409).send({
-                success: false,
-                message: "Due balance changed concurrently. Please refresh and try again."
+        let updatedPurchase = null;
+        const session = getClient().startSession();
+        try {
+            await session.withTransaction(async () => {
+                const updatedResult = await purchaseCollection.findOneAndUpdate(
+                    filter,
+                    updateOp,
+                    { returnDocument: "after", session }
+                );
+                updatedPurchase = updatedResult && (updatedResult._id ? updatedResult : updatedResult.value);
+                if (!updatedPurchase) {
+                    const conflictErr = new Error("Due balance changed concurrently. Please refresh and try again.");
+                    conflictErr.statusCode = 409;
+                    throw conflictErr;
+                }
+                await supplierPaymentCollection.insertOne(voucherDoc, { session });
             });
+        } finally {
+            await session.endSession();
         }
 
         res.send({
@@ -1780,9 +1972,13 @@ const payPurchaseDue = async (req, res) => {
                 ? "Purchase due settled in full"
                 : `Paid ${amount} successfully`,
             purchase: updatedPurchase,
-            payment: paymentEntry
+            payment: paymentEntry,
+            voucher: voucherDoc
         });
     } catch (err) {
+        if (err.statusCode === 409) {
+            return res.status(409).send({ success: false, message: err.message });
+        }
         console.error("Error paying purchase due:", err);
         res.status(500).send({ success: false, message: "Failed to record supplier due payment" });
     }

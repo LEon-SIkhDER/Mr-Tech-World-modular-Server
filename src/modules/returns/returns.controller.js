@@ -8,6 +8,7 @@ const {
     findMatchingVariantIndex,
     restockVariantInventory
 } = require('../../utils/restockInventory');
+const { buildDhakaDateRange } = require('../../utils/dateRange');
 
 const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
 
@@ -1249,11 +1250,10 @@ const getReturns = async (req, res) => {
         }
 
         if (startDate || endDate) {
-            const sStr = startDate ? String(startDate).slice(0, 10) : '0000-01-01';
-            const eStr = endDate ? String(endDate).slice(0, 10) : '9999-12-31';
-            andConditions.push({
-                returnDateStr: { $gte: sStr, $lte: eStr }
-            });
+            const dateRange = buildDhakaDateRange(startDate, endDate);
+            if (dateRange) {
+                andConditions.push({ returnDate: dateRange });
+            }
         }
 
         if (search && String(search).trim()) {

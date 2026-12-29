@@ -3,6 +3,7 @@ const crypto = require('crypto');
 const { getCollections } = require('../../config/db');
 const { generateVariantId } = require('../../utils/idGenerators');
 const { deductBatchCost, getBatchFallbackUnitCost } = require('../../utils/batchCost');
+const { buildDhakaDateRange } = require('../../utils/dateRange');
 
 // Shared exchange base matcher & enrichment pipeline (joins linked outbound sale & live inbound product)
 const baseExchangeMatch = {
@@ -948,57 +949,16 @@ const getExchanges = async (req, res) => {
             return res.send(rawExchanges);
         }
 
-        // Helper to parse YYYY-MM-DD in local time without UTC off-by-one drift
-        const parseDateBoundary = (dateInput, isEnd) => {
-            if (!dateInput || typeof dateInput !== "string") return null;
-            const trimmed = dateInput.trim();
-            if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
-                const [y, m, d] = trimmed.split("-").map(Number);
-                const dt = isEnd
-                    ? new Date(y, m - 1, d, 23, 59, 59, 999)
-                    : new Date(y, m - 1, d, 0, 0, 0, 0);
-                return isNaN(dt.getTime()) ? null : { date: dt, str: trimmed };
-            }
-            const dt = new Date(trimmed);
-            if (isNaN(dt.getTime())) return null;
-            if (isEnd) dt.setHours(23, 59, 59, 999);
-            else dt.setHours(0, 0, 0, 0);
-            return { date: dt, str: trimmed.slice(0, 10) };
-        };
-
         const preLookupConditions = [];
         const postEnrichConditions = [];
         let hasActiveFilters = false;
 
-        // 1. Date range filter on purchaseDate / createdAt (applied before $lookup for speed)
-        const parsedStart = parseDateBoundary(startDate, false);
-        const parsedEnd = parseDateBoundary(endDate, true);
-        if (parsedStart || parsedEnd) {
-            hasActiveFilters = true;
-            if (parsedStart && parsedEnd) {
-                preLookupConditions.push({
-                    $or: [
-                        { purchaseDate: { $gte: parsedStart.str, $lte: parsedEnd.str } },
-                        { purchaseDate: { $gte: parsedStart.date, $lte: parsedEnd.date } },
-                        { createdAt: { $gte: parsedStart.date, $lte: parsedEnd.date } }
-                    ]
-                });
-            } else if (parsedStart) {
-                preLookupConditions.push({
-                    $or: [
-                        { purchaseDate: { $gte: parsedStart.str } },
-                        { purchaseDate: { $gte: parsedStart.date } },
-                        { createdAt: { $gte: parsedStart.date } }
-                    ]
-                });
-            } else if (parsedEnd) {
-                preLookupConditions.push({
-                    $or: [
-                        { purchaseDate: { $lte: parsedEnd.str } },
-                        { purchaseDate: { $lte: parsedEnd.date } },
-                        { createdAt: { $lte: parsedEnd.date } }
-                    ]
-                });
+        // 1. Date range filter on purchaseDate (Asia/Dhaka half-open BSON Date range, applied before $lookup)
+        if (startDate || endDate) {
+            const dateRange = buildDhakaDateRange(startDate, endDate);
+            if (dateRange) {
+                hasActiveFilters = true;
+                preLookupConditions.push({ purchaseDate: dateRange });
             }
         }
 
@@ -1798,7 +1758,7 @@ const createExchange = async (req, res) => {
             exchangeNo: exchangeNo,
             purchaseType: "exchange",
             isExchange: true,
-            purchaseDate: now.toLocaleDateString("en-CA"),
+            purchaseDate: now,
             createdAt: now,
             updatedAt: now,
 
@@ -2126,7 +2086,7 @@ const createExchange = async (req, res) => {
                     returnStatus: "none",
                     refundAmount: 0,
                     returns: [],
-                    saleDate: now.toISOString(),
+                    saleDate: now,
                     createdAt: now,
                     updatedAt: now
                 };
@@ -3663,7 +3623,7 @@ const fullUpdateExchange = async (req, res) => {
                     returnStatus: "none",
                     refundAmount: 0,
                     returns: [],
-                    saleDate: now.toISOString(),
+                    saleDate: now,
                     createdAt: now,
                     updatedAt: now
                 });

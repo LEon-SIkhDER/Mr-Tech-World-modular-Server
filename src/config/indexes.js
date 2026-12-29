@@ -13,6 +13,7 @@ function ensureIndexes({
     salesCollection.createIndex({ invoiceNo: 1 }, { unique: true }).catch(err => console.error("Error creating sales invoice index:", err));
 
     salesCollection.createIndex({ createdAt: -1 }).catch(() => { });
+    salesCollection.createIndex({ saleDate: -1 }).catch(() => { });
     salesCollection.createIndex({ paymentStatus: 1 }).catch(() => { });
     salesCollection.createIndex({ paymentMethod: 1 }).catch(() => { });
     salesCollection.createIndex({ totalPayable: 1 }).catch(() => { });
@@ -58,6 +59,7 @@ function ensureIndexes({
         purchaseReturnCollection.createIndex({ supplierId: 1, createdAt: -1 }).catch(() => { });
         purchaseReturnCollection.createIndex({ "items.purchaseId": 1 }).catch(() => { });
         purchaseReturnCollection.createIndex({ createdAt: -1 }).catch(() => { });
+        purchaseReturnCollection.createIndex({ returnDate: -1 }).catch(() => { });
     }
     salesCollection.createIndex({ exchangeId: 1 }).catch(() => { });
     salesCollection.createIndex({ exchangeNo: 1 }).catch(() => { });
@@ -86,6 +88,7 @@ function ensureIndexes({
         returnCollection.createIndex({ productIdStr: 1, status: 1 }).catch(() => { });
         returnCollection.createIndex({ supplierIdStr: 1, status: 1 }).catch(() => { });
         returnCollection.createIndex({ saleIdStr: 1 }).catch(() => { });
+        returnCollection.createIndex({ returnDate: -1 }).catch(() => { });
         returnCollection.createIndex({ returnDateStr: 1 }).catch(() => { });
         returnCollection.createIndex({ "imeis.imei1": 1 }).catch(() => { });
         returnCollection.createIndex({ barcode: 1 }).catch(() => { });

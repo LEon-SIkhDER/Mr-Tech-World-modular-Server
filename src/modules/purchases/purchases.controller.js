@@ -6,6 +6,10 @@ const {
     allocateExtraAcrossVariants,
     reconcileBatchExtraOnPurchaseEdit
 } = require('../../utils/batchCost');
+const {
+    resolveDhakaBusinessDate,
+    buildDhakaDateRange
+} = require('../../utils/dateRange');
 
 const getPurchases = async (req, res) => {
     const { purchaseCollection } = getCollections();
@@ -37,44 +41,11 @@ const getPurchases = async (req, res) => {
 
         const andConditions = [];
 
-        // 1. Date range filter on purchaseDate / createdAt
+        // 1. Date range filter on purchaseDate (Asia/Dhaka half-open BSON Date range)
         if (startDate || endDate) {
-            if (startDate && endDate) {
-                const s = new Date(startDate);
-                s.setHours(0, 0, 0, 0);
-                const e = new Date(endDate);
-                e.setHours(23, 59, 59, 999);
-                const sStr = startDate.slice(0, 10);
-                const eStr = endDate.slice(0, 10);
-                andConditions.push({
-                    $or: [
-                        { purchaseDate: { $gte: sStr, $lte: eStr } },
-                        { purchaseDate: { $gte: s, $lte: e } },
-                        { createdAt: { $gte: s, $lte: e } }
-                    ]
-                });
-            } else if (startDate) {
-                const s = new Date(startDate);
-                s.setHours(0, 0, 0, 0);
-                const sStr = startDate.slice(0, 10);
-                andConditions.push({
-                    $or: [
-                        { purchaseDate: { $gte: sStr } },
-                        { purchaseDate: { $gte: s } },
-                        { createdAt: { $gte: s } }
-                    ]
-                });
-            } else if (endDate) {
-                const e = new Date(endDate);
-                e.setHours(23, 59, 59, 999);
-                const eStr = endDate.slice(0, 10);
-                andConditions.push({
-                    $or: [
-                        { purchaseDate: { $lte: eStr } },
-                        { purchaseDate: { $lte: e } },
-                        { createdAt: { $lte: e } }
-                    ]
-                });
+            const dateRange = buildDhakaDateRange(startDate, endDate);
+            if (dateRange) {
+                andConditions.push({ purchaseDate: dateRange });
             }
         }
 
@@ -497,8 +468,11 @@ const createPurchase = async (req, res) => {
 
     try {
         const data = req.body;
-        data.createdAt = new Date();
-        data.updatedAt = new Date();
+        const now = new Date();
+        data.createdAt = now;
+        data.updatedAt = now;
+        const purchaseDateObj = resolveDhakaBusinessDate(data.purchaseDate, now);
+        data.purchaseDate = purchaseDateObj;
 
         // 1. Origin & Exchange Traceability
         const purchaseType = data.purchaseType || (data.isExchange ? "exchange" : "wholesale");
@@ -630,7 +604,7 @@ const createPurchase = async (req, res) => {
                 {
                     amount: paidAmount,
                     method: paymentMethod,
-                    date: data.purchaseDate ? new Date(data.purchaseDate) : new Date(),
+                    date: purchaseDateObj,
                     note: data.paymentNote || (purchaseType === "exchange" ? "Exchange value credited" : "Initial payment")
                 }
             ] : []);
@@ -643,7 +617,7 @@ const createPurchase = async (req, res) => {
                     paymentId,
                     amount: Number(p.amount) || 0,
                     method: p.method || paymentMethod,
-                    date: p.date ? new Date(p.date) : new Date(),
+                    date: p.date ? resolveDhakaBusinessDate(p.date, purchaseDateObj) : purchaseDateObj,
                     note: p.note || data.paymentNote || ""
                 };
             })
@@ -701,8 +675,8 @@ const createPurchase = async (req, res) => {
                     receivedQuantity: incomingQty,
                     remainingQuantity: incomingQty,
                     imeis: incomingImeis,
-                    purchaseDate: data.purchaseDate ? new Date(data.purchaseDate) : new Date(),
-                    createdAt: new Date()
+                    purchaseDate: purchaseDateObj,
+                    createdAt: now
                 };
 
                 const incomingVariantId = (incoming.variantId || "").trim();
@@ -988,7 +962,12 @@ const updatePurchase = async (req, res) => {
         }
 
         if (data.invoiceNo !== undefined) updatedFields.invoiceNo = typeof data.invoiceNo === "string" ? data.invoiceNo.trim() : data.invoiceNo;
-        if (data.purchaseDate !== undefined) updatedFields.purchaseDate = data.purchaseDate;
+        if (data.purchaseDate !== undefined) {
+            updatedFields.purchaseDate = resolveDhakaBusinessDate(
+                data.purchaseDate,
+                existingPurchase.purchaseDate || existingPurchase.createdAt || new Date()
+            );
+        }
         if (data.condition !== undefined) updatedFields.condition = data.condition;
         if (data.warranty !== undefined) updatedFields.warranty = Number(data.warranty) || 0;
         if (data.notes !== undefined) {
@@ -1140,7 +1119,10 @@ const updatePurchase = async (req, res) => {
 
         if (variantsProvided || productChanged || batchMetaChanged) {
             const batchInvoiceNo = effectiveInvoiceNo || (effectivePurchaseType === "exchange" ? effectiveExchangeNo : "") || "";
-            const batchDateObj = effectivePurchaseDate ? new Date(effectivePurchaseDate) : (existingPurchase.createdAt ? new Date(existingPurchase.createdAt) : new Date());
+            const batchDateObj = resolveDhakaBusinessDate(
+                effectivePurchaseDate,
+                existingPurchase.createdAt || new Date()
+            );
 
             if (productChanged) {
                 let newProduct = null;

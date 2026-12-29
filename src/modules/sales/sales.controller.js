@@ -3,6 +3,12 @@ const crypto = require('crypto');
 const { getCollections } = require('../../config/db');
 const { deductBatchCost, getBatchFallbackUnitCost } = require('../../utils/batchCost');
 const { findMatchingVariantIndex } = require('../../utils/restockInventory');
+const {
+    isValidDateOnly,
+    getDhakaDateStr,
+    resolveDhakaBusinessDate,
+    buildDhakaDateRange
+} = require('../../utils/dateRange');
 
 const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
 
@@ -237,29 +243,13 @@ const getSalesReport = async (req, res) => {
         const andConditions = [];
         let hasActiveFilters = false;
 
-        // 1. Date range filter on createdAt / saleDate
+        // 1. Date range filter on saleDate (Asia/Dhaka half-open BSON Date range)
         if (startDate || endDate) {
-            hasActiveFilters = true;
-            const dateQuery = {};
-            const isoQuery = {};
-            if (startDate) {
-                const s = new Date(startDate);
-                s.setHours(0, 0, 0, 0);
-                dateQuery.$gte = s;
-                isoQuery.$gte = s.toISOString();
+            const dateRange = buildDhakaDateRange(startDate, endDate);
+            if (dateRange) {
+                hasActiveFilters = true;
+                andConditions.push({ saleDate: dateRange });
             }
-            if (endDate) {
-                const e = new Date(endDate);
-                e.setHours(23, 59, 59, 999);
-                dateQuery.$lte = e;
-                isoQuery.$lte = e.toISOString();
-            }
-            andConditions.push({
-                $or: [
-                    { createdAt: dateQuery },
-                    { saleDate: isoQuery }
-                ]
-            });
         }
 
         // 2. Search query filter
@@ -362,8 +352,10 @@ const getSalesReport = async (req, res) => {
         const limitNum = Math.max(1, Math.min(200, parseInt(limit, 10) || 10));
         const skipNum = (pageNum - 1) * limitNum;
 
-        const allowedSortFields = ['createdAt', 'totalPayable', 'paidAmount', 'netCollection', 'dueAmount', 'totalCartItems'];
-        const sortField = allowedSortFields.includes(sortBy) ? sortBy : 'createdAt';
+        const allowedSortFields = ['createdAt', 'saleDate', 'totalPayable', 'paidAmount', 'netCollection', 'dueAmount', 'totalCartItems'];
+        const sortField = (sortBy === 'createdAt' || sortBy === 'saleDate')
+            ? 'saleDate'
+            : (allowedSortFields.includes(sortBy) ? sortBy : 'saleDate');
         const sortDirection = sortOrder === 'asc' ? 1 : -1;
 
         const netCollectionStages = [
@@ -930,9 +922,11 @@ const createSale = async (req, res) => {
         }
 
         // Preserve invoiceNo if already generated (e.g. from exchange flow)
+        const now = new Date();
         saleData.invoiceNo = saleData.invoiceNo || generateInvoiceNo();
-        saleData.createdAt = new Date();
-        saleData.updatedAt = new Date();
+        saleData.createdAt = now;
+        saleData.updatedAt = now;
+        saleData.saleDate = resolveDhakaBusinessDate(saleData.saleDate, now);
 
         // 🌟 Exchange Normalization
         const isExchange = Boolean(saleData.isExchange || saleData.saleType === "exchange");
@@ -961,14 +955,14 @@ const createSale = async (req, res) => {
                         paymentId: generatePaymentId(),
                         method: "Exchange",
                         amount: saleData.exchangeCredit,
-                        date: new Date(),
+                        date: saleData.saleDate,
                         note: `Exchange credit from ${saleData.exchangeDevice?.productName || 'old device'}`
                     },
                     ...(saleData.cashPaid > 0 ? [{
                         paymentId: generatePaymentId(),
                         method: saleData.paymentMethod || "Cash",
                         amount: saleData.cashPaid,
-                        date: new Date(),
+                        date: saleData.saleDate,
                         note: "Initial pay-in cash"
                     }] : [])
                 ];
@@ -978,7 +972,7 @@ const createSale = async (req, res) => {
                         paymentId: generatePaymentId(),
                         method: saleData.paymentMethod || "Cash",
                         amount: paidAmount,
-                        date: new Date(),
+                        date: saleData.saleDate,
                         note: "Payment upon sale"
                     }
                 ];
@@ -2227,6 +2221,454 @@ const deleteSale = async (req, res) => {
     }
 };
 
+const updateSale = async (req, res) => {
+    const {
+        salesCollection,
+        productCollection,
+        purchaseCollection,
+        returnCollection,
+        damagedItemCollection
+    } = getCollections();
+
+    try {
+        const id = String(req.params.id || '').trim();
+        if (!id) {
+            return res.status(400).send({ success: false, message: "Sale ID is required" });
+        }
+
+        const query = ObjectId.isValid(id)
+            ? { $or: [{ _id: new ObjectId(id) }, { invoiceNo: id }] }
+            : { invoiceNo: id };
+
+        const sale = await salesCollection.findOne(query);
+        if (!sale) {
+            return res.status(404).send({ success: false, message: "Sale record not found" });
+        }
+
+        // 1. Block cancelled sales
+        if (String(sale.orderStatus || '').toLowerCase() === 'cancelled') {
+            return res.status(400).send({
+                success: false,
+                message: "Cancelled sales cannot be edited."
+            });
+        }
+
+        // 2. Block exchange-linked sales
+        const isExchangeSale = Boolean(
+            sale.isExchange || sale.saleType === 'exchange' || sale.exchangeId || sale.exchangeNo
+        );
+        if (isExchangeSale) {
+            return res.status(400).send({
+                success: false,
+                message: "Exchange-linked sales cannot be edited here. Please edit from the All Exchanges page."
+            });
+        }
+
+        // 3. Detect embedded or live return / damage records
+        const hasEmbeddedReturns =
+            String(sale.returnStatus || 'none').toLowerCase() !== 'none' ||
+            (Array.isArray(sale.returns) && sale.returns.length > 0) ||
+            Number(sale.refundAmount) > 0 ||
+            Number(sale.cashRefunded) > 0 ||
+            (Array.isArray(sale.items) && sale.items.some((it) => Number(it?.returnedQuantity) > 0));
+
+        const [linkedReturnDoc, linkedDamagedDoc] = await Promise.all([
+            returnCollection.findOne(
+                { $or: [{ saleId: sale._id }, { saleIdStr: sale._id.toString() }] },
+                { projection: { _id: 1, returnNo: 1 } }
+            ),
+            damagedItemCollection.findOne(
+                { $or: [{ saleId: sale._id }, { saleIdStr: sale._id.toString() }] },
+                { projection: { _id: 1 } }
+            )
+        ]);
+
+        const hasReturns = Boolean(hasEmbeddedReturns || linkedReturnDoc || linkedDamagedDoc);
+        const body = req.body || {};
+        const now = new Date();
+
+        // Always-editable customer & note fields
+        const nextCustomer = {
+            ...(sale.customer || {}),
+            name: String(body.customer?.name ?? sale.customer?.name ?? '').trim() || 'Walk-In Customer',
+            phone: String(body.customer?.phone ?? sale.customer?.phone ?? '').trim(),
+            address: String(body.customer?.address ?? sale.customer?.address ?? '').trim()
+        };
+        const nextNote = body.note !== undefined ? String(body.note || '').trim() : (sale.note || '');
+
+        const origItems = Array.isArray(sale.items) ? sale.items : [];
+        if (body.items !== undefined) {
+            if (!Array.isArray(body.items) || body.items.length !== origItems.length) {
+                return res.status(400).send({
+                    success: false,
+                    message: "Item count cannot be changed when editing a sale."
+                });
+            }
+        }
+
+        const origDateObj = sale.saleDate instanceof Date
+            ? sale.saleDate
+            : new Date(sale.saleDate || sale.createdAt || now);
+        const safeOrigDateObj = Number.isNaN(origDateObj.getTime()) ? now : origDateObj;
+        const origDhakaDateStr = getDhakaDateStr(safeOrigDateObj);
+
+        // 4. Restricted metadata-only update path when sale already has returns
+        if (hasReturns) {
+            const origPriceType = sale.priceType || origItems[0]?.priceType || 'mrp';
+            const origDiscountType = sale.discountType === 'percent' ? 'percent' : 'flat';
+            const origDiscountValue = round2(Number(sale.discountValue) || 0);
+            const origDeliveryFee = round2(Number(sale.deliveryFee) || 0);
+            const origPaidAmount = round2(Number(sale.paidAmount) || 0);
+            const origPaymentMethod = String(sale.paymentMethod || 'Cash').trim();
+
+            if (body.priceType !== undefined && String(body.priceType) !== String(origPriceType)) {
+                return res.status(400).send({
+                    success: false,
+                    message: "Cannot change price tier on a sale with processed returns."
+                });
+            }
+            if (body.saleDate !== undefined && String(body.saleDate).trim() && String(body.saleDate).trim() !== origDhakaDateStr) {
+                return res.status(400).send({
+                    success: false,
+                    message: "Cannot change sale date on a sale with processed returns."
+                });
+            }
+            if (body.discountType !== undefined && String(body.discountType) !== origDiscountType) {
+                return res.status(400).send({
+                    success: false,
+                    message: "Cannot change discount on a sale with processed returns."
+                });
+            }
+            if (body.discountValue !== undefined && round2(Number(body.discountValue) || 0) !== origDiscountValue) {
+                return res.status(400).send({
+                    success: false,
+                    message: "Cannot change discount value on a sale with processed returns."
+                });
+            }
+            if (body.deliveryFee !== undefined && round2(Number(body.deliveryFee) || 0) !== origDeliveryFee) {
+                return res.status(400).send({
+                    success: false,
+                    message: "Cannot change delivery fee on a sale with processed returns."
+                });
+            }
+            if (body.paidAmount !== undefined && round2(Number(body.paidAmount) || 0) !== origPaidAmount) {
+                return res.status(400).send({
+                    success: false,
+                    message: "Cannot change paid amount on a sale with processed returns."
+                });
+            }
+            if (
+                body.paymentMethod !== undefined &&
+                String(body.paymentMethod).trim().toLowerCase() !== origPaymentMethod.toLowerCase()
+            ) {
+                return res.status(400).send({
+                    success: false,
+                    message: "Cannot change payment method on a sale with processed returns."
+                });
+            }
+
+            const updatedItems = origItems.map((origItem, idx) => {
+                const reqItem = Array.isArray(body.items) ? body.items[idx] : null;
+                if (reqItem && reqItem.unitPrice !== undefined) {
+                    const parsedUnit = Number(reqItem.unitPrice);
+                    const origUnit = round2(
+                        origItem.unitPrice !== undefined && origItem.unitPrice !== null
+                            ? Number(origItem.unitPrice) || 0
+                            : (Number(origItem.total) || 0) / Math.max(1, Number(origItem.quantity) || 1)
+                    );
+                    if (!Number.isFinite(parsedUnit) || round2(parsedUnit) !== origUnit) {
+                        throw Object.assign(
+                            new Error("Cannot change item unit prices on a sale with processed returns."),
+                            { statusCode: 400 }
+                        );
+                    }
+                }
+                const rawWarranty = reqItem?.warranty !== undefined ? Number(reqItem.warranty) : Number(origItem.warranty || 0);
+                if (!Number.isFinite(rawWarranty) || rawWarranty < 0) {
+                    throw Object.assign(
+                        new Error(`Invalid warranty value for "${origItem.name || `Item #${idx + 1}`}".`),
+                        { statusCode: 400 }
+                    );
+                }
+                return {
+                    ...origItem,
+                    warranty: Math.max(0, Math.round(rawWarranty))
+                };
+            });
+
+            const updateResult = await salesCollection.findOneAndUpdate(
+                { _id: sale._id },
+                {
+                    $set: {
+                        customer: nextCustomer,
+                        note: nextNote,
+                        items: updatedItems,
+                        updatedAt: now
+                    }
+                },
+                { returnDocument: 'after' }
+            );
+            const updatedSale = updateResult && (updateResult._id ? updateResult : updateResult.value);
+
+            return res.send({
+                success: true,
+                message: `Sale ${sale.invoiceNo || ''} details updated successfully`,
+                sale: updatedSale
+            });
+        }
+
+        // 5. Full edit path (no returns)
+        const nextPriceType = body.priceType === 'retailPrice'
+            ? 'retailPrice'
+            : (body.priceType === 'mrp' ? 'mrp' : (sale.priceType || 'mrp'));
+
+        const nextItems = origItems.map((origItem, idx) => {
+            const reqItem = Array.isArray(body.items) ? body.items[idx] : null;
+            const qty = Math.max(1, Number(origItem.quantity) || 1);
+            const rawUnitPrice = reqItem?.unitPrice !== undefined
+                ? Number(reqItem.unitPrice)
+                : (origItem.unitPrice !== undefined && origItem.unitPrice !== null
+                    ? Number(origItem.unitPrice)
+                    : round2((Number(origItem.total) || 0) / qty));
+
+            if (!Number.isFinite(rawUnitPrice) || rawUnitPrice < 0) {
+                throw Object.assign(
+                    new Error(`Invalid unit price for "${origItem.name || `Item #${idx + 1}`}".`),
+                    { statusCode: 400 }
+                );
+            }
+
+            const rawWarranty = reqItem?.warranty !== undefined
+                ? Number(reqItem.warranty)
+                : Number(origItem.warranty || 0);
+            if (!Number.isFinite(rawWarranty) || rawWarranty < 0) {
+                throw Object.assign(
+                    new Error(`Invalid warranty value for "${origItem.name || `Item #${idx + 1}`}".`),
+                    { statusCode: 400 }
+                );
+            }
+
+            const nextUnitPrice = round2(rawUnitPrice);
+            return {
+                ...origItem,
+                priceType: nextPriceType,
+                unitPrice: nextUnitPrice,
+                total: round2(nextUnitPrice * qty),
+                warranty: Math.max(0, Math.round(rawWarranty))
+            };
+        });
+
+        const nextSubtotal = round2(
+            nextItems.reduce((sum, it) => sum + (Number(it.total) || 0), 0)
+        );
+        const nextDiscountType = body.discountType === 'percent'
+            ? 'percent'
+            : (body.discountType === 'flat' ? 'flat' : (sale.discountType || 'flat'));
+
+        const rawDiscountVal = body.discountValue !== undefined
+            ? Number(body.discountValue)
+            : Number(sale.discountValue || 0);
+        if (!Number.isFinite(rawDiscountVal) || rawDiscountVal < 0) {
+            return res.status(400).send({ success: false, message: "Discount value must be 0 or greater." });
+        }
+        const nextDiscountValue = round2(rawDiscountVal);
+        const nextDiscountAmount = round2(
+            nextDiscountType === 'percent'
+                ? Math.min(nextSubtotal, (nextSubtotal * Math.min(100, nextDiscountValue)) / 100)
+                : Math.min(nextSubtotal, nextDiscountValue)
+        );
+
+        const rawDeliveryFee = body.deliveryFee !== undefined
+            ? Number(body.deliveryFee)
+            : Number(sale.deliveryFee || 0);
+        if (!Number.isFinite(rawDeliveryFee) || rawDeliveryFee < 0) {
+            return res.status(400).send({ success: false, message: "Delivery fee must be 0 or greater." });
+        }
+        const nextDeliveryFee = round2(rawDeliveryFee);
+        const nextTotalPayable = round2(Math.max(0, nextSubtotal - nextDiscountAmount + nextDeliveryFee));
+
+        const rawPaidAmount = body.paidAmount !== undefined
+            ? Number(body.paidAmount)
+            : Number(sale.paidAmount || 0);
+        if (!Number.isFinite(rawPaidAmount) || rawPaidAmount < 0) {
+            return res.status(400).send({ success: false, message: "Paid amount must be 0 or greater." });
+        }
+        const nextPaidAmount = round2(rawPaidAmount);
+        if (nextPaidAmount > nextTotalPayable) {
+            return res.status(400).send({
+                success: false,
+                message: `Paid amount (৳${nextPaidAmount.toLocaleString()}) cannot exceed total payable (৳${nextTotalPayable.toLocaleString()}).`
+            });
+        }
+
+        const nextDueAmount = round2(Math.max(0, nextTotalPayable - nextPaidAmount));
+        const nextChangeDue = 0;
+        const nextPaymentStatus = nextDueAmount === 0 ? 'paid' : (nextPaidAmount > 0 ? 'partial' : 'due');
+
+        const ALLOWED_METHODS = ["Cash", "bKash", "Nagad", "Card", "Rocket", "Bank Transfer", "Others"];
+        const requestedMethod = String(body.paymentMethod ?? sale.paymentMethod ?? 'Cash').trim();
+        const matchedMethod = ALLOWED_METHODS.find((m) => m.toLowerCase() === requestedMethod.toLowerCase());
+        const nextPaymentMethod = matchedMethod || sale.paymentMethod || 'Cash';
+
+        // Sale Date (Asia/Dhaka timezone-safe BSON Date; preserve original timestamp if calendar date unchanged)
+        let nextSaleDate = safeOrigDateObj;
+        let dateChanged = false;
+
+        if (body.saleDate !== undefined && String(body.saleDate).trim() !== '') {
+            const submittedDateStr = String(body.saleDate).trim();
+            if (!isValidDateOnly(submittedDateStr)) {
+                return res.status(400).send({ success: false, message: "Invalid sale date format (expected valid YYYY-MM-DD)." });
+            }
+            if (submittedDateStr !== origDhakaDateStr) {
+                nextSaleDate = resolveDhakaBusinessDate(submittedDateStr, safeOrigDateObj);
+                dateChanged = true;
+            }
+        }
+
+        // Reconcile payments[] so Overview (cashInByDate & dueRecovery) and Sales Report (netCollection) stay exact
+        const existingPayments = Array.isArray(sale.payments) ? sale.payments : [];
+        const dueEntries = [];
+        const initialEntries = [];
+        for (const p of existingPayments) {
+            if (!p || p.method === 'Exchange') continue;
+            if (p.type === 'due_collection' || (p.remainingDue !== undefined && p.remainingDue !== null)) {
+                dueEntries.push({ ...p });
+            } else {
+                initialEntries.push({ ...p });
+            }
+        }
+
+        let nextPayments = [];
+        const initialDate = dateChanged
+            ? nextSaleDate
+            : (initialEntries[0]?.date ? new Date(initialEntries[0].date) : nextSaleDate);
+
+        if (dueEntries.length === 0) {
+            if (nextPaidAmount > 0) {
+                nextPayments = [
+                    {
+                        paymentId: initialEntries[0]?.paymentId || generatePaymentId(),
+                        method: nextPaymentMethod,
+                        amount: nextPaidAmount,
+                        date: Number.isNaN(initialDate.getTime()) ? nextSaleDate : initialDate,
+                        note: initialEntries[0]?.note || 'Payment upon sale'
+                    }
+                ];
+            }
+        } else {
+            const dueTotal = round2(dueEntries.reduce((s, p) => s + (Number(p.amount) || 0), 0));
+            if (nextPaidAmount >= dueTotal) {
+                const initAmt = round2(nextPaidAmount - dueTotal);
+                const initList = initAmt > 0
+                    ? [
+                        {
+                            paymentId: initialEntries[0]?.paymentId || generatePaymentId(),
+                            method: nextPaymentMethod,
+                            amount: initAmt,
+                            date: Number.isNaN(initialDate.getTime()) ? nextSaleDate : initialDate,
+                            note: initialEntries[0]?.note || 'Payment upon sale'
+                        }
+                    ]
+                    : [];
+
+                let runningPaid = initAmt;
+                const updatedDueEntries = dueEntries.map((entry) => {
+                    const amt = round2(Number(entry.amount) || 0);
+                    runningPaid = round2(runningPaid + amt);
+                    return {
+                        ...entry,
+                        amount: amt,
+                        remainingDue: round2(Math.max(0, nextTotalPayable - runningPaid))
+                    };
+                });
+                nextPayments = [...initList, ...updatedDueEntries];
+            } else {
+                // Paid amount reduced below due collection entries: trim backwards from latest due entries
+                let excessToTrim = round2(dueTotal - nextPaidAmount);
+                const trimmedRev = [];
+                for (let i = dueEntries.length - 1; i >= 0; i--) {
+                    const entry = dueEntries[i];
+                    const amt = round2(Number(entry.amount) || 0);
+                    if (excessToTrim >= amt) {
+                        excessToTrim = round2(excessToTrim - amt);
+                    } else if (excessToTrim > 0) {
+                        trimmedRev.push({ ...entry, amount: round2(amt - excessToTrim) });
+                        excessToTrim = 0;
+                    } else {
+                        trimmedRev.push({ ...entry, amount: amt });
+                    }
+                }
+                const keptDueEntries = trimmedRev.reverse();
+                let runningPaid = 0;
+                nextPayments = keptDueEntries.map((entry) => {
+                    runningPaid = round2(runningPaid + entry.amount);
+                    return {
+                        ...entry,
+                        remainingDue: round2(Math.max(0, nextTotalPayable - runningPaid))
+                    };
+                });
+            }
+        }
+
+        // Recalculate profit preserving original batch COGS
+        let effectiveTotalCost;
+        if (sale.totalCost !== undefined && sale.totalCost !== null && Number.isFinite(Number(sale.totalCost))) {
+            effectiveTotalCost = Math.round(Number(sale.totalCost));
+        } else {
+            const profitMeta = await enrichSalesWithProfit(
+                [{ ...sale, items: nextItems }],
+                productCollection,
+                purchaseCollection
+            );
+            effectiveTotalCost = Math.round(Number(profitMeta.totalCost) || 0);
+        }
+        const netRevenue = Math.round(Math.max(0, nextTotalPayable - nextDeliveryFee));
+        const nextGrossProfit = Math.round(netRevenue - effectiveTotalCost);
+
+        const updateResult = await salesCollection.findOneAndUpdate(
+            { _id: sale._id },
+            {
+                $set: {
+                    customer: nextCustomer,
+                    note: nextNote,
+                    priceType: nextPriceType,
+                    items: nextItems,
+                    subtotal: nextSubtotal,
+                    discountType: nextDiscountType,
+                    discountValue: nextDiscountValue,
+                    discountAmount: nextDiscountAmount,
+                    deliveryFee: nextDeliveryFee,
+                    totalPayable: nextTotalPayable,
+                    paymentMethod: nextPaymentMethod,
+                    paidAmount: nextPaidAmount,
+                    dueAmount: nextDueAmount,
+                    changeDue: nextChangeDue,
+                    paymentStatus: nextPaymentStatus,
+                    payments: nextPayments,
+                    totalCost: effectiveTotalCost,
+                    grossProfit: nextGrossProfit,
+                    saleDate: nextSaleDate,
+                    updatedAt: now
+                }
+            },
+            { returnDocument: 'after' }
+        );
+        const updatedSale = updateResult && (updateResult._id ? updateResult : updateResult.value);
+
+        res.send({
+            success: true,
+            message: `Sale ${sale.invoiceNo || ''} updated successfully`,
+            sale: updatedSale
+        });
+    } catch (err) {
+        if (err?.statusCode === 400) {
+            return res.status(400).send({ success: false, message: err.message });
+        }
+        console.error("Error updating sale:", err);
+        res.status(500).send({ success: false, message: "Failed to update sale" });
+    }
+};
+
 module.exports = {
     getSalesReport,
     getSaleById,
@@ -2234,5 +2676,6 @@ module.exports = {
     createSale,
     collectSaleDue,
     returnSale,
-    deleteSale
+    deleteSale,
+    updateSale
 };

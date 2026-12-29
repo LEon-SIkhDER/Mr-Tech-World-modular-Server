@@ -1,6 +1,10 @@
 const { ObjectId } = require('mongodb');
 const { getCollections } = require('../../config/db');
 const { generateReturnNo } = require('../../utils/idGenerators');
+const {
+    resolveDhakaBusinessDate,
+    buildDhakaDateRange
+} = require('../../utils/dateRange');
 
 const roundMoney = (val) => Math.round((Number(val) || 0) * 100) / 100;
 
@@ -820,12 +824,8 @@ const createPurchaseReturn = async (req, res) => {
         const now = new Date();
         const returnId = new ObjectId();
         const returnNo = await generateReturnNo();
-        const returnDate =
-            typeof body.returnDate === 'string' && body.returnDate.trim()
-                ? body.returnDate.trim()
-                : now.toLocaleDateString('en-CA');
-        const returnDateObj = new Date(returnDate);
-        const safeReturnDateObj = Number.isNaN(returnDateObj.getTime()) ? now : returnDateObj;
+        const safeReturnDateObj = resolveDhakaBusinessDate(body.returnDate, now);
+        const returnDate = safeReturnDateObj;
 
         const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
         const notes = typeof body.notes === 'string' ? body.notes.trim() : '';
@@ -1040,26 +1040,10 @@ const getPurchaseReturns = async (req, res) => {
         }
 
         if (startDate || endDate) {
-            const dateOr = [];
-            if (startDate && endDate) {
-                const s = new Date(startDate);
-                s.setHours(0, 0, 0, 0);
-                const e = new Date(endDate);
-                e.setHours(23, 59, 59, 999);
-                dateOr.push({ returnDate: { $gte: startDate.slice(0, 10), $lte: endDate.slice(0, 10) } });
-                dateOr.push({ createdAt: { $gte: s, $lte: e } });
-            } else if (startDate) {
-                const s = new Date(startDate);
-                s.setHours(0, 0, 0, 0);
-                dateOr.push({ returnDate: { $gte: startDate.slice(0, 10) } });
-                dateOr.push({ createdAt: { $gte: s } });
-            } else if (endDate) {
-                const e = new Date(endDate);
-                e.setHours(23, 59, 59, 999);
-                dateOr.push({ returnDate: { $lte: endDate.slice(0, 10) } });
-                dateOr.push({ createdAt: { $lte: e } });
+            const dateRange = buildDhakaDateRange(startDate, endDate);
+            if (dateRange) {
+                andConditions.push({ returnDate: dateRange });
             }
-            if (dateOr.length > 0) andConditions.push({ $or: dateOr });
         }
 
         if (search && search.trim()) {

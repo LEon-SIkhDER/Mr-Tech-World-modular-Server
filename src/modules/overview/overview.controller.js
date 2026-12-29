@@ -50,11 +50,11 @@ const getOverview = async (req, res) => {
             salesCollection.aggregate([
                 {
                     $addFields: {
-                        dateObj: { $toDate: { $ifNull: ['$createdAt', '$saleDate'] } },
+                        dateObj: { $toDate: { $ifNull: ['$saleDate', '$createdAt'] } },
                         dateStr: {
                             $dateToString: {
                                 format: '%Y-%m-%d',
-                                date: { $toDate: { $ifNull: ['$createdAt', '$saleDate'] } },
+                                date: { $toDate: { $ifNull: ['$saleDate', '$createdAt'] } },
                                 timezone: timeZone
                             }
                         }

@@ -91,7 +91,8 @@ const getUsers = async (req, res) => {
                             $project: {
                                 _id: 0,
                                 updatedAt: 1,
-                                createdAt: 1
+                                createdAt: 1,
+                                expiresAt: 1
                             }
                         }
                     ],
@@ -137,14 +138,38 @@ const getUsers = async (req, res) => {
                             }
                         ]
                     },
+                    hasActiveSession: {
+                        $gt: [
+                            {
+                                $size: {
+                                    $filter: {
+                                        input: "$userSessions",
+                                        as: "s",
+                                        cond: {
+                                            $or: [
+                                                { $eq: [{ $ifNull: ["$$s.expiresAt", null] }, null] },
+                                                { $gt: ["$$s.expiresAt", "$$NOW"] }
+                                            ]
+                                        }
+                                    }
+                                }
+                            },
+                            0
+                        ]
+                    },
                     lastActiveAt: {
-                        $max: {
-                            $map: {
-                                input: "$userSessions",
-                                as: "s",
-                                in: { $ifNull: ["$$s.updatedAt", "$$s.createdAt"] }
+                        $max: [
+                            "$lastActiveAt",
+                            {
+                                $max: {
+                                    $map: {
+                                        input: "$userSessions",
+                                        as: "s",
+                                        in: { $ifNull: ["$$s.updatedAt", "$$s.createdAt"] }
+                                    }
+                                }
                             }
-                        }
+                        ]
                     },
                     createdAt: 1,
                     updatedAt: 1

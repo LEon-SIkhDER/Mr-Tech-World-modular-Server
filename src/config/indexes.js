@@ -83,6 +83,15 @@ function ensureIndexes({
         signupTokenCollection.createIndex({ token: 1 }, { unique: true }).catch(err => console.error("Error creating signupToken index:", err));
         signupTokenCollection.createIndex({ expiresAt: 1 }).catch(() => { });
         signupTokenCollection.createIndex({ createdAt: -1 }).catch(() => { });
+        signupTokenCollection.createIndex({ createdAt: 1 }, { expireAfterSeconds: 86400 }).catch(err => {
+            if (err && err.codeName === 'IndexOptionsConflict') {
+                signupTokenCollection.dropIndex("createdAt_1").then(() => {
+                    signupTokenCollection.createIndex({ createdAt: 1 }, { expireAfterSeconds: 86400 });
+                }).catch(() => { });
+            } else {
+                console.error("Error creating signupToken TTL index:", err);
+            }
+        });
         signupTokenCollection.createIndex({ status: 1 }).catch(() => { });
     }
     if (damagedItemCollection) {

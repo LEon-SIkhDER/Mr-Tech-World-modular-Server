@@ -71,7 +71,154 @@ function resolveProductImage(prod, saleItem) {
 }
 
 /**
- * Resolves supplier, purchase invoice, base purchase price, and unit COGS for a sale item.
+ * Derives authoritative return & replacement state for a single sale item across multiple warranty claims.
+ * Works identically for both new multi-return records and legacy sales where `replace` incremented `returnedQuantity`.
+ */
+function deriveSaleItemReturnSummary(saleItem, itemIdx, saleReturnsList = []) {
+    const origQty = Math.max(1, Number(saleItem?.quantity) || 1);
+    const origImeis = (Array.isArray(saleItem?.imeis) ? saleItem.imeis : [])
+        .map(normalizeImeiObj)
+        .filter(Boolean);
+
+    const hasReturnsArr = Array.isArray(saleReturnsList) && saleReturnsList.length > 0;
+    let netRefundedQty = 0;
+    let replacedQty = 0;
+    let allReturnedImeis = [];
+    let allReplacementImeis = [];
+
+    if (hasReturnsArr) {
+        const sProdId = saleItem?.productId ? String(saleItem.productId) : '';
+        const sVarId = String(saleItem?.variantId || '').trim();
+        const sBarcode = String(saleItem?.barcode || '').trim().toLowerCase();
+
+        for (const sr of saleReturnsList) {
+            if (!sr) continue;
+            const isRep = String(sr.customerAction || 'refund').toLowerCase() === 'replace';
+            const srItems = Array.isArray(sr.items) ? sr.items : [];
+            for (const li of srItems) {
+                if (!li) continue;
+                let matched = false;
+                if (Number.isInteger(li.itemIndex)) {
+                    matched = li.itemIndex === itemIdx;
+                } else {
+                    const sameProd = sProdId && String(li.productId || '') === sProdId;
+                    const sameVar = sVarId && li.variantId && String(li.variantId).trim() === sVarId;
+                    const sameBar = sBarcode && li.barcode && String(li.barcode).trim().toLowerCase() === sBarcode;
+                    matched = Boolean(sameProd && (sameVar || sameBar || (!sVarId && !li.variantId)));
+                }
+                if (!matched) continue;
+
+                const q = Math.max(0, Number(li.quantity) || 0);
+                if (isRep) replacedQty += q;
+                else netRefundedQty += q;
+
+                const liImeis = (Array.isArray(li.imeis) ? li.imeis : [])
+                    .map(normalizeImeiObj)
+                    .filter(Boolean);
+                allReturnedImeis.push(...liImeis);
+
+                if (isRep) {
+                    const liRepImeis = (Array.isArray(li.replacementImeis) ? li.replacementImeis : [])
+                        .map(normalizeImeiObj)
+                        .filter(Boolean);
+                    allReplacementImeis.push(...liRepImeis);
+                }
+            }
+        }
+
+        // Legacy safeguard: if saleItem has IMEIs recorded directly that were missing from legacy sr.items
+        if (allReturnedImeis.length === 0 && Array.isArray(saleItem?.returnedImeis) && saleItem.returnedImeis.length > 0) {
+            allReturnedImeis = saleItem.returnedImeis.map(normalizeImeiObj).filter(Boolean);
+        }
+        if (allReplacementImeis.length === 0 && Array.isArray(saleItem?.replacementImeis) && saleItem.replacementImeis.length > 0) {
+            allReplacementImeis = saleItem.replacementImeis.map(normalizeImeiObj).filter(Boolean);
+        }
+    } else {
+        allReturnedImeis = (Array.isArray(saleItem?.returnedImeis) ? saleItem.returnedImeis : [])
+            .map(normalizeImeiObj)
+            .filter(Boolean);
+        allReplacementImeis = (Array.isArray(saleItem?.replacementImeis) ? saleItem.replacementImeis : [])
+            .map(normalizeImeiObj)
+            .filter(Boolean);
+
+        if (saleItem?.replacedQuantity !== undefined && saleItem?.replacedQuantity !== null) {
+            replacedQty = Math.max(0, Number(saleItem.replacedQuantity) || 0);
+            netRefundedQty = Math.max(0, Number(saleItem.returnedQuantity) || 0);
+        } else if (String(saleItem?.lastCustomerAction || '').toLowerCase() === 'replace') {
+            replacedQty = allReplacementImeis.length > 0
+                ? allReplacementImeis.length
+                : Math.max(0, Number(saleItem.returnedQuantity) || 0);
+            netRefundedQty = Math.max(0, (Number(saleItem.returnedQuantity) || 0) - replacedQty);
+        } else {
+            replacedQty = allReplacementImeis.length;
+            netRefundedQty = Math.max(0, Number(saleItem.returnedQuantity) || 0);
+        }
+    }
+
+    const activeHeldQty = Math.max(0, origQty - netRefundedQty);
+
+    const issuedSequence = [
+        ...origImeis.map((im) => ({ ...im, isReplacementUnit: false, replacementRound: 0 })),
+        ...allReplacementImeis.map((im, idx) => ({ ...im, isReplacementUnit: true, replacementRound: idx + 1 }))
+    ];
+
+    const remReturnedCounts = new Map();
+    for (const ri of allReturnedImeis) {
+        const key = getImeiLowerKey(ri);
+        if (!key) continue;
+        remReturnedCounts.set(key, (remReturnedCounts.get(key) || 0) + 1);
+    }
+
+    const issuedImeisWithStatus = issuedSequence.map((im) => {
+        const key = getImeiLowerKey(im);
+        const rem = key ? (remReturnedCounts.get(key) || 0) : 0;
+        if (rem > 0) {
+            remReturnedCounts.set(key, rem - 1);
+            return { ...im, isAlreadyReturned: true };
+        }
+        return { ...im, isAlreadyReturned: false };
+    });
+
+    const activeHeldImeis = issuedImeisWithStatus
+        .filter((x) => !x.isAlreadyReturned)
+        .map(({ imei1, imei2 }) => ({ imei1, imei2 }));
+
+    const itemReturnStatus =
+        activeHeldQty <= 0
+            ? 'fully_returned'
+            : netRefundedQty > 0
+              ? 'partial'
+              : replacedQty > 0
+                ? 'replaced'
+                : 'none';
+
+    return {
+        origQty,
+        netRefundedQty,
+        replacedQty,
+        activeHeldQty,
+        allReturnedImeis,
+        allReplacementImeis,
+        issuedImeisWithStatus,
+        activeHeldImeis,
+        itemReturnStatus
+    };
+}
+
+function deriveSaleOverallReturnStatus(saleItems = [], saleReturnsList = []) {
+    if (!Array.isArray(saleItems) || saleItems.length === 0) return 'none';
+    const summaries = saleItems.map((it, idx) => deriveSaleItemReturnSummary(it, idx, saleReturnsList));
+    if (summaries.every((s) => s.activeHeldQty <= 0)) return 'fully_returned';
+    if (summaries.some((s) => s.netRefundedQty > 0)) return 'partial';
+    if (summaries.some((s) => s.replacedQty > 0) || (Array.isArray(saleReturnsList) && saleReturnsList.length > 0)) {
+        return 'replaced';
+    }
+    return 'none';
+}
+
+/**
+ * Resolves supplier, purchase invoice, base purchase price, and unit COGS for a sale item
+ * (or a specific replacement unit being returned in a subsequent warranty claim).
  */
 function resolveOriginBatchAndCost(saleItem, product, purchasesForProduct, returnedImeis = []) {
     const returnedImeiKeys = new Set(
@@ -84,6 +231,28 @@ function resolveOriginBatchAndCost(saleItem, product, purchasesForProduct, retur
             .map(getImeiLowerKey)
             .filter(Boolean)
     );
+    const isReturningReplacementImei =
+        returnedImeiKeys.size > 0 &&
+        Array.from(returnedImeiKeys).some((k) => !saleItemImeiKeys.has(k));
+
+    // Check recorded replacementUnitsMeta first when returning a previously replaced unit
+    const repUnitsMeta = Array.isArray(saleItem?.replacementUnitsMeta) ? saleItem.replacementUnitsMeta : [];
+    let matchedRepMeta = null;
+    if (repUnitsMeta.length > 0) {
+        if (returnedImeiKeys.size > 0) {
+            for (let i = repUnitsMeta.length - 1; i >= 0; i--) {
+                const m = repUnitsMeta[i];
+                const mk = m?.imei1 ? String(m.imei1).trim().toLowerCase() : '';
+                if (mk && returnedImeiKeys.has(mk)) {
+                    matchedRepMeta = m;
+                    break;
+                }
+            }
+        } else if (saleItemImeiKeys.size === 0 && (Number(saleItem?.replacedQuantity) || 0) > 0) {
+            matchedRepMeta = repUnitsMeta[repUnitsMeta.length - 1];
+        }
+    }
+
     const targetImeiKeys = returnedImeiKeys.size > 0 ? returnedImeiKeys : saleItemImeiKeys;
 
     let matchedVariant = null;
@@ -94,6 +263,7 @@ function resolveOriginBatchAndCost(saleItem, product, purchasesForProduct, retur
 
     const batches = Array.isArray(matchedVariant?.batches) ? matchedVariant.batches : [];
     let matchedBatch = null;
+    let matchedBatchByExactImei = false;
 
     // 1. Exact IMEI match in product batches
     if (targetImeiKeys.size > 0 && batches.length > 0) {
@@ -102,11 +272,13 @@ function resolveOriginBatchAndCost(saleItem, product, purchasesForProduct, retur
                 Array.isArray(b.imeis) &&
                 b.imeis.some((bi) => targetImeiKeys.has(getImeiLowerKey(bi)))
         );
+        if (matchedBatch) matchedBatchByExactImei = true;
     }
 
     // 2. Exact IMEI match in purchaseCollection (important because sold IMEIs were removed from batch.imeis!)
     let matchedPurchase = null;
     let matchedPurchaseVariant = null;
+    let matchedPurchaseByExactImei = false;
     if (Array.isArray(purchasesForProduct) && purchasesForProduct.length > 0) {
         if (targetImeiKeys.size > 0) {
             for (const pur of purchasesForProduct) {
@@ -119,6 +291,7 @@ function resolveOriginBatchAndCost(saleItem, product, purchasesForProduct, retur
                 if (foundVar) {
                     matchedPurchase = pur;
                     matchedPurchaseVariant = foundVar;
+                    matchedPurchaseByExactImei = true;
                     break;
                 }
             }
@@ -129,7 +302,7 @@ function resolveOriginBatchAndCost(saleItem, product, purchasesForProduct, retur
             const sVarId = String(saleItem?.variantId || '').trim();
             const sBarcode = String(saleItem?.barcode || '').trim().toLowerCase();
             const sTitle = String(saleItem?.variantTitle || '').trim().toLowerCase();
-            const targetBase = Number(saleItem?.baseCostPrice);
+            const targetBase = Number(matchedRepMeta?.unitPurchasePrice || saleItem?.baseCostPrice);
 
             for (const pur of purchasesForProduct) {
                 if (pur.isExchange || pur.purchaseType === 'exchange') continue;
@@ -158,7 +331,7 @@ function resolveOriginBatchAndCost(saleItem, product, purchasesForProduct, retur
 
     // 3. Fallback batch match by baseCostPrice or latest non-return vendor batch
     if (!matchedBatch && batches.length > 0) {
-        const targetBase = Number(saleItem?.baseCostPrice);
+        const targetBase = Number(matchedRepMeta?.unitPurchasePrice || saleItem?.baseCostPrice);
         if (Number.isFinite(targetBase) && targetBase > 0) {
             for (let i = batches.length - 1; i >= 0; i--) {
                 const b = batches[i];
@@ -181,47 +354,120 @@ function resolveOriginBatchAndCost(saleItem, product, purchasesForProduct, retur
         }
     }
 
-    const rawSupId =
-        saleItem?.supplierId ||
-        matchedPurchase?.supplierId ||
-        matchedPurchase?.supplier?.supplierId ||
-        matchedBatch?.supplierId ||
-        null;
+    const preferReplacementOrigin = Boolean(
+        matchedRepMeta || (isReturningReplacementImei && (matchedPurchaseByExactImei || matchedBatchByExactImei))
+    );
+
+    const rawSupId = preferReplacementOrigin
+        ? (
+              matchedRepMeta?.supplierId ||
+              (matchedPurchaseByExactImei ? (matchedPurchase?.supplierId || matchedPurchase?.supplier?.supplierId) : null) ||
+              (matchedBatchByExactImei ? matchedBatch?.supplierId : null) ||
+              matchedPurchase?.supplierId ||
+              matchedBatch?.supplierId ||
+              saleItem?.supplierId ||
+              null
+          )
+        : (
+              saleItem?.supplierId ||
+              matchedPurchase?.supplierId ||
+              matchedPurchase?.supplier?.supplierId ||
+              matchedBatch?.supplierId ||
+              null
+          );
     const supplierIdStr = rawSupId ? String(rawSupId).trim() : '';
     const supplierId = supplierIdStr && ObjectId.isValid(supplierIdStr) ? new ObjectId(supplierIdStr) : null;
+
     const supplierName = (
-        saleItem?.supplierName ||
-        matchedPurchase?.supplierName ||
-        matchedPurchase?.supplier?.name ||
-        (typeof matchedPurchase?.supplier === 'string' ? matchedPurchase.supplier : '') ||
-        (matchedBatch?.supplierType !== 'return' ? matchedBatch?.supplierName : '') ||
-        product?.supplierName ||
-        ''
+        preferReplacementOrigin
+            ? (
+                  matchedRepMeta?.supplierName ||
+                  (matchedPurchaseByExactImei ? (matchedPurchase?.supplierName || matchedPurchase?.supplier?.name) : '') ||
+                  (matchedBatchByExactImei ? matchedBatch?.supplierName : '') ||
+                  matchedPurchase?.supplierName ||
+                  matchedPurchase?.supplier?.name ||
+                  saleItem?.supplierName ||
+                  product?.supplierName ||
+                  ''
+              )
+            : (
+                  saleItem?.supplierName ||
+                  matchedPurchase?.supplierName ||
+                  matchedPurchase?.supplier?.name ||
+                  (typeof matchedPurchase?.supplier === 'string' ? matchedPurchase.supplier : '') ||
+                  (matchedBatch?.supplierType !== 'return' ? matchedBatch?.supplierName : '') ||
+                  product?.supplierName ||
+                  ''
+              )
     ).trim();
 
     const purchaseId = matchedPurchase?._id || null;
     const purchaseInvoiceNo = String(
-        saleItem?.purchaseInvoiceNo ||
-        matchedPurchase?.invoiceNo ||
-        (matchedBatch?.supplierType !== 'return' ? matchedBatch?.invoiceNo : '') ||
-        ''
+        preferReplacementOrigin
+            ? (
+                  matchedRepMeta?.invoiceNo ||
+                  (matchedPurchaseByExactImei ? matchedPurchase?.invoiceNo : '') ||
+                  (matchedBatchByExactImei ? matchedBatch?.invoiceNo : '') ||
+                  matchedPurchase?.invoiceNo ||
+                  saleItem?.purchaseInvoiceNo ||
+                  ''
+              )
+            : (
+                  saleItem?.purchaseInvoiceNo ||
+                  matchedPurchase?.invoiceNo ||
+                  (matchedBatch?.supplierType !== 'return' ? matchedBatch?.invoiceNo : '') ||
+                  ''
+              )
     ).trim();
 
     const origQty = Math.max(1, Number(saleItem?.quantity) || 1);
-    const savedUnitBase =
-        saleItem?.baseCostPrice !== undefined && Number(saleItem.baseCostPrice) > 0
-            ? Number(saleItem.baseCostPrice)
-            : Number(matchedPurchaseVariant?.purchasePrice || matchedBatch?.purchasePrice || 0);
 
+    let savedUnitBase = 0;
     let savedUnitCost = 0;
-    if (saleItem?.costPrice !== undefined && saleItem?.costPrice !== null && Number.isFinite(Number(saleItem.costPrice)) && Number(saleItem.costPrice) > 0) {
-        savedUnitCost = Math.round(Number(saleItem.costPrice));
-    } else if (saleItem?.totalCost !== undefined && saleItem?.totalCost !== null && Number(saleItem.totalCost) > 0) {
-        savedUnitCost = Math.round(Number(saleItem.totalCost) / origQty);
-    } else if (matchedBatch) {
-        savedUnitCost = getBatchFallbackUnitCost(matchedBatch);
-    } else if (savedUnitBase > 0) {
-        savedUnitCost = Math.round(savedUnitBase);
+
+    if (preferReplacementOrigin) {
+        savedUnitBase = Number(
+            matchedRepMeta?.unitPurchasePrice ||
+            (matchedPurchaseByExactImei ? matchedPurchaseVariant?.purchasePrice : 0) ||
+            (matchedBatchByExactImei ? matchedBatch?.purchasePrice : 0) ||
+            matchedPurchaseVariant?.purchasePrice ||
+            matchedBatch?.purchasePrice ||
+            saleItem?.baseCostPrice ||
+            0
+        );
+        if (matchedRepMeta && Number(matchedRepMeta.unitCostPrice) > 0) {
+            savedUnitCost = Math.round(Number(matchedRepMeta.unitCostPrice));
+        } else if (matchedBatchByExactImei && matchedBatch) {
+            savedUnitCost = getBatchFallbackUnitCost(matchedBatch);
+        } else if (matchedPurchaseByExactImei && matchedPurchaseVariant) {
+            const pQty = Math.max(1, Number(matchedPurchaseVariant.quantity) || 1);
+            const pExtra = Math.round(
+                (Number(matchedPurchaseVariant.allocatedExtraCost) || 0) +
+                (Number(matchedPurchaseVariant.returnSendingExtraCost) || 0)
+            );
+            savedUnitCost = Math.round((Number(matchedPurchaseVariant.purchasePrice) || 0) + pExtra / pQty);
+        } else if (savedUnitBase > 0) {
+            savedUnitCost = Math.round(savedUnitBase);
+        }
+    }
+
+    if (!savedUnitBase) {
+        savedUnitBase =
+            saleItem?.baseCostPrice !== undefined && Number(saleItem.baseCostPrice) > 0
+                ? Number(saleItem.baseCostPrice)
+                : Number(matchedPurchaseVariant?.purchasePrice || matchedBatch?.purchasePrice || 0);
+    }
+
+    if (!savedUnitCost) {
+        if (saleItem?.costPrice !== undefined && saleItem?.costPrice !== null && Number.isFinite(Number(saleItem.costPrice)) && Number(saleItem.costPrice) > 0) {
+            savedUnitCost = Math.round(Number(saleItem.costPrice));
+        } else if (saleItem?.totalCost !== undefined && saleItem?.totalCost !== null && Number(saleItem.totalCost) > 0) {
+            savedUnitCost = Math.round(Number(saleItem.totalCost) / origQty);
+        } else if (matchedBatch) {
+            savedUnitCost = getBatchFallbackUnitCost(matchedBatch);
+        } else if (savedUnitBase > 0) {
+            savedUnitCost = Math.round(savedUnitBase);
+        }
     }
 
     const unitPurchasePrice = Math.round(savedUnitBase > 0 ? savedUnitBase : savedUnitCost);
@@ -241,13 +487,14 @@ function resolveOriginBatchAndCost(saleItem, product, purchasesForProduct, retur
 
 /**
  * Deducts replacement unit(s) from a product variant (FIFO or exact replacement IMEIs)
- * and returns { updatedVariant, totalCost }.
+ * and returns { updatedVariant, totalCost, deductedUnitsMeta }.
  */
 function deductReplacementFromVariant(variant, deductQty, replacementImeis = [], now = new Date()) {
+    const cleanRepImeis = (Array.isArray(replacementImeis) ? replacementImeis : [])
+        .map(normalizeImeiObj)
+        .filter(Boolean);
     const repImeiSet = new Set(
-        (Array.isArray(replacementImeis) ? replacementImeis : [])
-            .map(getImeiLowerKey)
-            .filter(Boolean)
+        cleanRepImeis.map(getImeiLowerKey).filter(Boolean)
     );
 
     const filterImeis = (list) =>
@@ -263,11 +510,14 @@ function deductReplacementFromVariant(variant, deductQty, replacementImeis = [],
     const fallbackEffectiveUnitCost = firstPositiveBatch
         ? getBatchFallbackUnitCost(firstPositiveBatch)
         : Math.round(Number(variant.purchasePrice ?? 0) || 0);
+    const fallbackBaseUnitCost = Math.round(Number(firstPositiveBatch?.purchasePrice ?? variant.purchasePrice ?? 0) || 0);
 
     let qtyToDeduct = deductQty;
     let deductedQty = 0;
     let deductedTotalCost = 0;
     const workingBatches = (variant.batches || []).map((b) => ({ ...b }));
+    const deductedUnitsMeta = [];
+    const assignedImeiKeys = new Set();
 
     // Pass 1: exact IMEI batch deduction
     if (repImeiSet.size > 0) {
@@ -277,18 +527,38 @@ function deductReplacementFromVariant(variant, deductQty, replacementImeis = [],
             const available = Number(batch.remainingQuantity) || 0;
             if (available <= 0 || !Array.isArray(batch.imeis) || batch.imeis.length === 0) continue;
 
-            const matchedCount = batch.imeis.reduce((cnt, bi) => {
-                const im1 = typeof bi === 'object' ? String(bi.imei1 || '').trim().toLowerCase() : String(bi || '').trim().toLowerCase();
-                const im2 = typeof bi === 'object' ? String(bi.imei2 || '').trim().toLowerCase() : '';
-                const hit = (im1 && repImeiSet.has(im1)) || (im2 && repImeiSet.has(im2));
-                return cnt + (hit ? 1 : 0);
-            }, 0);
+            const matchedBatchImeis = [];
+            for (const bi of batch.imeis) {
+                const norm = normalizeImeiObj(bi);
+                if (!norm) continue;
+                const k1 = norm.imei1.toLowerCase();
+                const k2 = norm.imei2 ? norm.imei2.toLowerCase() : '';
+                if ((k1 && repImeiSet.has(k1)) || (k2 && repImeiSet.has(k2))) {
+                    matchedBatchImeis.push(norm);
+                }
+            }
 
+            const matchedCount = matchedBatchImeis.length;
             if (matchedCount <= 0) continue;
             const step = deductBatchCost(batch, Math.min(matchedCount, qtyToDeduct));
             qtyToDeduct -= step.deducted;
             deductedQty += step.deducted;
             deductedTotalCost += step.totalCost;
+
+            const uBase = Math.round(Number(batch.purchasePrice) || 0);
+            const uTotal = step.deducted > 0 ? Math.round(step.totalCost / step.deducted) : uBase;
+            for (let k = 0; k < step.deducted; k++) {
+                const im = matchedBatchImeis[k];
+                if (im?.imei1) assignedImeiKeys.add(im.imei1.toLowerCase());
+                deductedUnitsMeta.push({
+                    imei1: im?.imei1 || '',
+                    unitPurchasePrice: uBase > 0 ? uBase : uTotal,
+                    unitCostPrice: uTotal > 0 ? uTotal : uBase,
+                    supplierId: batch.supplierId ? String(batch.supplierId) : '',
+                    supplierName: batch.supplierName || '',
+                    invoiceNo: batch.invoiceNo || ''
+                });
+            }
 
             workingBatches[bIdx] = {
                 ...batch,
@@ -301,6 +571,9 @@ function deductReplacementFromVariant(variant, deductQty, replacementImeis = [],
         }
     }
 
+    const unassignedRepImeis = cleanRepImeis.filter((im) => !assignedImeiKeys.has(im.imei1.toLowerCase()));
+    let unassignedCursor = 0;
+
     // Pass 2: FIFO batch deduction
     for (let bIdx = 0; bIdx < workingBatches.length; bIdx++) {
         const batch = workingBatches[bIdx];
@@ -311,6 +584,21 @@ function deductReplacementFromVariant(variant, deductQty, replacementImeis = [],
                 qtyToDeduct -= step.deducted;
                 deductedQty += step.deducted;
                 deductedTotalCost += step.totalCost;
+
+                const uBase = Math.round(Number(batch.purchasePrice) || 0);
+                const uTotal = step.deducted > 0 ? Math.round(step.totalCost / step.deducted) : uBase;
+                for (let k = 0; k < step.deducted; k++) {
+                    const im = unassignedRepImeis[unassignedCursor] || null;
+                    if (im) unassignedCursor += 1;
+                    deductedUnitsMeta.push({
+                        imei1: im?.imei1 || '',
+                        unitPurchasePrice: uBase > 0 ? uBase : uTotal,
+                        unitCostPrice: uTotal > 0 ? uTotal : uBase,
+                        supplierId: batch.supplierId ? String(batch.supplierId) : '',
+                        supplierName: batch.supplierName || '',
+                        invoiceNo: batch.invoiceNo || ''
+                    });
+                }
 
                 workingBatches[bIdx] = {
                     ...batch,
@@ -332,6 +620,19 @@ function deductReplacementFromVariant(variant, deductQty, replacementImeis = [],
     }
 
     const unbatched = Math.max(0, deductQty - deductedQty);
+    for (let k = 0; k < unbatched; k++) {
+        const im = unassignedRepImeis[unassignedCursor] || null;
+        if (im) unassignedCursor += 1;
+        deductedUnitsMeta.push({
+            imei1: im?.imei1 || '',
+            unitPurchasePrice: fallbackBaseUnitCost > 0 ? fallbackBaseUnitCost : fallbackEffectiveUnitCost,
+            unitCostPrice: fallbackEffectiveUnitCost,
+            supplierId: firstPositiveBatch?.supplierId ? String(firstPositiveBatch.supplierId) : '',
+            supplierName: firstPositiveBatch?.supplierName || '',
+            invoiceNo: firstPositiveBatch?.invoiceNo || ''
+        });
+    }
+
     const totalCost = Math.round(deductedTotalCost + unbatched * fallbackEffectiveUnitCost);
 
     return {
@@ -342,7 +643,8 @@ function deductReplacementFromVariant(variant, deductQty, replacementImeis = [],
             imeis: filterImeis(variant.imeis),
             updatedAt: now
         },
-        totalCost
+        totalCost,
+        deductedUnitsMeta
     };
 }
 
@@ -466,7 +768,8 @@ const getSaleReturnContext = async (req, res) => {
             const pidStr = it?.productId ? String(it.productId) : '';
             const prod = pidStr ? productMap.get(pidStr) : null;
             const purs = pidStr ? (purchasesByProd.get(pidStr) || []) : [];
-            const origin = resolveOriginBatchAndCost(it, prod, purs, []);
+            const itemSummary = deriveSaleItemReturnSummary(it, idx, sale.returns);
+            const origin = resolveOriginBatchAndCost(it, prod, purs, itemSummary.activeHeldImeis);
             const variant = origin.matchedVariant;
 
             const availableStock = Math.max(0, Number(variant?.quantity) || 0);
@@ -480,7 +783,12 @@ const getSaleReturnContext = async (req, res) => {
                 variantId: variant?.variantId || it?.variantId || '',
                 variantTitle: variant?.title || it?.variantTitle || 'Standard',
                 barcode: variant?.barcode || it?.barcode || '',
-                hasImei: Boolean(prod?.hasImei || (Array.isArray(it?.imeis) && it.imeis.length > 0)),
+                hasImei: Boolean(prod?.hasImei || itemSummary.issuedImeisWithStatus.length > 0),
+                returnableQty: itemSummary.activeHeldQty,
+                netRefundedQty: itemSummary.netRefundedQty,
+                replacedQty: itemSummary.replacedQty,
+                activeHeldImeis: itemSummary.activeHeldImeis,
+                issuedImeis: itemSummary.issuedImeisWithStatus,
                 availableStock,
                 availableReplacementImeis,
                 supplierId: origin.supplierIdStr || '',
@@ -548,13 +856,14 @@ const processSaleReturn = async (req, res) => {
             return res.status(400).send({ success: false, message: 'Sale has no items to return' });
         }
 
-        const allAlreadyReturned = saleItems.every(
-            (it) => (Number(it?.returnedQuantity) || 0) >= Math.max(1, Number(it?.quantity) || 1)
+        const itemSummaries = saleItems.map((it, idx) =>
+            deriveSaleItemReturnSummary(it, idx, sale.returns)
         );
-        if (String(sale.returnStatus || 'none').toLowerCase() === 'fully_returned' || allAlreadyReturned) {
+        const allPermanentlyReturned = itemSummaries.every((s) => s.activeHeldQty <= 0);
+        if (allPermanentlyReturned) {
             return res.status(400).send({
                 success: false,
-                message: 'All items in this sale have already been returned'
+                message: 'All items in this sale have already been permanently returned'
             });
         }
 
@@ -655,9 +964,9 @@ const processSaleReturn = async (req, res) => {
             seenIndices.add(itemIndex);
 
             const saleItem = saleItems[itemIndex];
-            const origQty = Math.max(1, Number(saleItem.quantity) || 1);
-            const alreadyReturnedQty = Math.max(0, Number(saleItem.returnedQuantity) || 0);
-            const remainingQty = Math.max(0, origQty - alreadyReturnedQty);
+            const itemSummary = itemSummaries[itemIndex];
+            const origQty = itemSummary.origQty;
+            const remainingQty = itemSummary.activeHeldQty;
 
             const reqQty = Number(reqItem?.quantity);
             if (!Number.isInteger(reqQty) || reqQty < 1 || reqQty > remainingQty) {
@@ -667,15 +976,10 @@ const processSaleReturn = async (req, res) => {
                 });
             }
 
-            const soldImeis = Array.isArray(saleItem.imeis)
-                ? saleItem.imeis.map(normalizeImeiObj).filter(Boolean)
-                : [];
-            const alreadyReturnedImeis = Array.isArray(saleItem.returnedImeis)
-                ? saleItem.returnedImeis
-                : [];
-
+            const isImeiTrackedItem = itemSummary.issuedImeisWithStatus.length > 0;
             let matchedImeis = [];
-            if (soldImeis.length > 0) {
+            const pickedKeys = new Set();
+            if (isImeiTrackedItem) {
                 const reqImeis = Array.isArray(reqItem?.imeis) ? reqItem.imeis : [];
                 if (reqImeis.length !== reqQty) {
                     return res.status(400).send({
@@ -684,32 +988,37 @@ const processSaleReturn = async (req, res) => {
                     });
                 }
 
-                const soldImeiMap = new Map(soldImeis.map((im) => [im.imei1.toLowerCase(), im]));
-                const returnedKeySet = new Set(alreadyReturnedImeis.map(getImeiLowerKey).filter(Boolean));
-                const pickedKeys = new Set();
+                const activeHeldImeiMap = new Map(
+                    itemSummary.activeHeldImeis.map((im) => [im.imei1.toLowerCase(), im])
+                );
+                const returnedKeySet = new Set(
+                    itemSummary.issuedImeisWithStatus
+                        .filter((x) => x.isAlreadyReturned)
+                        .map((x) => x.imei1.toLowerCase())
+                );
 
                 for (const rawIm of reqImeis) {
                     const key = getImeiLowerKey(rawIm);
-                    if (!key || !soldImeiMap.has(key)) {
+                    if (!key || !activeHeldImeiMap.has(key)) {
+                        if (key && returnedKeySet.has(key)) {
+                            return res.status(400).send({
+                                success: false,
+                                message: `IMEI "${rawIm?.imei1 || rawIm}" has already been returned earlier`
+                            });
+                        }
                         return res.status(400).send({
                             success: false,
-                            message: `IMEI "${rawIm?.imei1 || rawIm}" was not sold on this invoice for ${saleItem.name || 'item'}`
-                        });
-                    }
-                    if (returnedKeySet.has(key)) {
-                        return res.status(400).send({
-                            success: false,
-                            message: `IMEI "${soldImeiMap.get(key).imei1}" has already been returned`
+                            message: `IMEI "${rawIm?.imei1 || rawIm}" is not currently held on this invoice for ${saleItem.name || 'item'}`
                         });
                     }
                     if (pickedKeys.has(key)) {
                         return res.status(400).send({
                             success: false,
-                            message: `Duplicate IMEI "${soldImeiMap.get(key).imei1}" selected`
+                            message: `Duplicate IMEI "${activeHeldImeiMap.get(key).imei1}" selected`
                         });
                     }
                     pickedKeys.add(key);
-                    matchedImeis.push(soldImeiMap.get(key));
+                    matchedImeis.push(activeHeldImeiMap.get(key));
                 }
             }
 
@@ -735,7 +1044,7 @@ const processSaleReturn = async (req, res) => {
                     });
                 }
 
-                const variantNeedsImei = Boolean(prod.hasImei || soldImeis.length > 0);
+                const variantNeedsImei = Boolean(prod.hasImei || isImeiTrackedItem);
                 if (variantNeedsImei) {
                     const liveImeis = (Array.isArray(variant.imeis) ? variant.imeis : [])
                         .map(normalizeImeiObj)
@@ -759,6 +1068,12 @@ const processSaleReturn = async (req, res) => {
                                 message: `Replacement IMEI "${rawRep?.imei1 || rawRep}" is not available in healthy stock`
                             });
                         }
+                        if (pickedKeys.has(rKey)) {
+                            return res.status(400).send({
+                                success: false,
+                                message: `Replacement IMEI "${liveImeiMap.get(rKey).imei1}" cannot be the same as the returned IMEI`
+                            });
+                        }
                         if (usedRepKeys.has(rKey)) {
                             return res.status(400).send({
                                 success: false,
@@ -777,12 +1092,11 @@ const processSaleReturn = async (req, res) => {
             validatedEntries.push({
                 itemIndex,
                 saleItem,
+                itemSummary,
                 prod,
                 vIdx,
                 reqQty,
                 origQty,
-                alreadyReturnedQty,
-                alreadyReturnedImeis,
                 matchedImeis,
                 matchedReplacementImeis,
                 unitSoldPrice,
@@ -805,12 +1119,11 @@ const processSaleReturn = async (req, res) => {
         const invoiceSubtotal = Number(sale.subtotal) > 0 ? Number(sale.subtotal) : calcInvoiceGross;
         const selectedGrossTotal = validatedEntries.reduce((sum, e) => sum + e.lineGrossSold, 0);
 
-        const isReturningAllRemaining = saleItems.every((it, idx) => {
-            const origQ = Math.max(1, Number(it?.quantity) || 1);
-            const prevRet = Math.max(0, Number(it?.returnedQuantity) || 0);
+        const isReturningAllRemaining = customerAction === 'refund' && saleItems.every((it, idx) => {
+            const s = itemSummaries[idx];
             const matchedEntry = validatedEntries.find((e) => e.itemIndex === idx);
             const addQ = matchedEntry ? matchedEntry.reqQty : 0;
-            return prevRet + addQ >= origQ;
+            return s.netRefundedQty + addQ >= s.origQty;
         });
 
         const proratedMaxForSelection = isReturningAllRemaining
@@ -912,6 +1225,7 @@ const processSaleReturn = async (req, res) => {
 
             // Step A: If customerAction === 'replace', deduct replacement unit(s) from healthy stock FIRST
             let replacementCost = 0;
+            let deductedUnitsMeta = [];
             if (customerAction === 'replace' && entry.prod && entry.vIdx !== -1) {
                 const deductRes = deductReplacementFromVariant(
                     entry.prod.variants[entry.vIdx],
@@ -921,6 +1235,7 @@ const processSaleReturn = async (req, res) => {
                 );
                 entry.prod.variants[entry.vIdx] = deductRes.updatedVariant;
                 replacementCost = deductRes.totalCost;
+                deductedUnitsMeta = Array.isArray(deductRes.deductedUnitsMeta) ? deductRes.deductedUnitsMeta : [];
                 touchedProductIds.add(pidStr);
             }
 
@@ -951,22 +1266,21 @@ const processSaleReturn = async (req, res) => {
             const recoveredAssetCost = disposition === 'damaged_loss' ? 0 : returnedItemCost;
             const returnProfitDelta = Math.round(-lineCredit - replacementCost + recoveredAssetCost);
 
-            const prevReplacedImeis = Array.isArray(entry.saleItem.replacementImeis)
-                ? entry.saleItem.replacementImeis
+            const prevRepUnitsMeta = Array.isArray(updatedSaleItems[entry.itemIndex].replacementUnitsMeta)
+                ? updatedSaleItems[entry.itemIndex].replacementUnitsMeta
                 : [];
-            const newReturnedQty = entry.alreadyReturnedQty + entry.reqQty;
-            const itemReturnStatus = newReturnedQty >= entry.origQty ? 'fully_returned' : 'partial';
-
             updatedSaleItems[entry.itemIndex] = {
                 ...updatedSaleItems[entry.itemIndex],
-                returnedQuantity: newReturnedQty,
-                returnedImeis: [...entry.alreadyReturnedImeis, ...entry.matchedImeis],
-                ...(entry.matchedReplacementImeis.length > 0
-                    ? { replacementImeis: [...prevReplacedImeis, ...entry.matchedReplacementImeis] }
+                ...(deductedUnitsMeta.length > 0
+                    ? {
+                        replacementUnitsMeta: [
+                            ...prevRepUnitsMeta,
+                            ...deductedUnitsMeta.map((m) => ({ ...m, returnNo }))
+                        ]
+                    }
                     : {}),
                 lastReturnDisposition: disposition,
-                lastCustomerAction: customerAction,
-                returnStatus: itemReturnStatus
+                lastCustomerAction: customerAction
             };
 
             const variantBarcode =
@@ -990,6 +1304,10 @@ const processSaleReturn = async (req, res) => {
                 saleIdStr: sale._id.toString(),
                 invoiceNo: sale.invoiceNo || '',
                 saleItemIndex: entry.itemIndex,
+                isReplacementReReturn: entry.itemSummary.replacedQty > 0,
+                replacementChainRound: customerAction === 'replace'
+                    ? entry.itemSummary.replacedQty + 1
+                    : entry.itemSummary.replacedQty,
                 customer: {
                     name: sale.customer?.name || 'Walk-In Customer',
                     phone: sale.customer?.phone || '',
@@ -1049,11 +1367,6 @@ const processSaleReturn = async (req, res) => {
             });
         }
 
-        const isFullReturn = updatedSaleItems.every(
-            (it) => (Number(it.returnedQuantity) || 0) >= Math.max(1, Number(it.quantity) || 1)
-        );
-        const newReturnStatus = isFullReturn ? 'fully_returned' : 'partial';
-
         // Build compact snapshots pushed onto sale.returns array for invoice details view
         const existingSaleReturns = Array.isArray(sale.returns) ? sale.returns : [];
         const newSaleReturnEntries = returnDocsToInsert.map((doc) => ({
@@ -1096,6 +1409,21 @@ const processSaleReturn = async (req, res) => {
         }));
 
         const allSaleReturnsAfter = [...existingSaleReturns, ...newSaleReturnEntries];
+
+        // Deterministically sync every saleItem's net refunded qty, replaced qty, IMEIs, and status
+        for (let idx = 0; idx < updatedSaleItems.length; idx++) {
+            const summary = deriveSaleItemReturnSummary(updatedSaleItems[idx], idx, allSaleReturnsAfter);
+            updatedSaleItems[idx] = {
+                ...updatedSaleItems[idx],
+                returnedQuantity: summary.netRefundedQty,
+                replacedQuantity: summary.replacedQty,
+                returnedImeis: summary.allReturnedImeis,
+                replacementImeis: summary.allReplacementImeis,
+                returnStatus: summary.itemReturnStatus
+            };
+        }
+        const newReturnStatus = deriveSaleOverallReturnStatus(updatedSaleItems, allSaleReturnsAfter);
+
         const draftSale = {
             ...sale,
             items: updatedSaleItems,
@@ -1114,7 +1442,8 @@ const processSaleReturn = async (req, res) => {
             $or: [
                 { refundAmount: existingRefundAmount },
                 ...(existingRefundAmount === 0 ? [{ refundAmount: { $exists: false } }] : [])
-            ]
+            ],
+            ...(Array.isArray(sale.returns) ? { returns: { $size: existingSaleReturns.length } } : {})
         };
 
         const updatedResult = await salesCollection.findOneAndUpdate(
@@ -2280,6 +2609,53 @@ const deleteReturn = async (req, res) => {
         const qty = Math.max(1, Number(returnDoc.quantity) || 1);
         const now = new Date();
 
+        // LIFO / Dependent-Return Guard for chained warranty replacements:
+        // Prevent undoing an earlier replacement return while a newer return on the same item still exists.
+        if (wasReplacement && returnDoc.saleId && ObjectId.isValid(returnDoc.saleId)) {
+            const siblingReturns = await returnCollection
+                .find({
+                    saleId: new ObjectId(returnDoc.saleId),
+                    _id: { $ne: returnDoc._id }
+                })
+                .sort({ createdAt: 1 })
+                .toArray();
+
+            const thisTime = new Date(returnDoc.createdAt || returnDoc.returnDate || 0).getTime();
+            const repImeiKeys = new Set(
+                (Array.isArray(returnDoc.replacementImeis) ? returnDoc.replacementImeis : [])
+                    .map(getImeiLowerKey)
+                    .filter(Boolean)
+            );
+
+            for (const sib of siblingReturns) {
+                const sibTime = new Date(sib.createdAt || sib.returnDate || 0).getTime();
+                if (sibTime < thisTime) continue;
+
+                const sameItem =
+                    (Number.isInteger(returnDoc.saleItemIndex) && Number.isInteger(sib.saleItemIndex)
+                        ? sib.saleItemIndex === returnDoc.saleItemIndex
+                        : (returnDoc.productIdStr && sib.productIdStr === returnDoc.productIdStr));
+                if (!sameItem) continue;
+
+                if (repImeiKeys.size > 0) {
+                    const sibReturnedRepImei = (Array.isArray(sib.imeis) ? sib.imeis : []).some((im) =>
+                        repImeiKeys.has(getImeiLowerKey(im))
+                    );
+                    if (sibReturnedRepImei) {
+                        return res.status(400).send({
+                            success: false,
+                            message: `Cannot undo return ${returnDoc.returnNo}: its replacement unit was already returned in a newer return (${sib.returnNo}). Undo ${sib.returnNo} first.`
+                        });
+                    }
+                } else {
+                    return res.status(400).send({
+                        success: false,
+                        message: `Cannot undo return ${returnDoc.returnNo}: a newer return (${sib.returnNo}) was recorded after this replacement. Undo ${sib.returnNo} first.`
+                    });
+                }
+            }
+        }
+
         // Pre-load and validate product inventory before deleting the return doc
         let product = null;
         let vIdx = -1;
@@ -2362,11 +2738,14 @@ const deleteReturn = async (req, res) => {
             }
 
             if (wasReplacement) {
+                const repUnitCost = Number(returnDoc.replacementCost) > 0
+                    ? Math.round(Number(returnDoc.replacementCost) / qty)
+                    : (returnDoc.unitCostPrice || returnDoc.unitPurchasePrice);
                 nextVariant = restockVariantInventory(
                     nextVariant,
                     {
-                        baseCostPrice: returnDoc.unitPurchasePrice,
-                        unitCostPrice: returnDoc.unitCostPrice,
+                        baseCostPrice: repUnitCost,
+                        unitCostPrice: repUnitCost,
                         supplierId: returnDoc.supplierId,
                         supplierName: returnDoc.supplierName
                     },
@@ -2416,42 +2795,28 @@ const deleteReturn = async (req, res) => {
 
                 if (targetIdx !== -1 && saleItems[targetIdx]) {
                     const targetItem = saleItems[targetIdx];
-                    const nextRetQty = Math.max(0, (Number(targetItem.returnedQuantity) || 0) - qty);
-                    const origQty = Math.max(1, Number(targetItem.quantity) || 1);
-
-                    const removedRetKeys = new Set(
-                        (Array.isArray(returnDoc.imeis) ? returnDoc.imeis : [])
-                            .map(getImeiLowerKey)
-                            .filter(Boolean)
-                    );
-                    const nextReturnedImeis = removedRetKeys.size > 0
-                        ? (Array.isArray(targetItem.returnedImeis) ? targetItem.returnedImeis : []).filter(
-                              (im) => !removedRetKeys.has(getImeiLowerKey(im))
-                          )
-                        : (Array.isArray(targetItem.returnedImeis) ? targetItem.returnedImeis : []);
-
-                    const updatedItem = {
-                        ...targetItem,
-                        returnedQuantity: nextRetQty,
-                        returnedImeis: nextReturnedImeis,
-                        returnStatus:
-                            nextRetQty <= 0
-                                ? 'none'
-                                : nextRetQty >= origQty
-                                  ? 'fully_returned'
-                                  : 'partial'
-                    };
-
-                    if (Array.isArray(returnDoc.replacementImeis) && returnDoc.replacementImeis.length > 0) {
-                        const removedRepKeys = new Set(
-                            returnDoc.replacementImeis.map(getImeiLowerKey).filter(Boolean)
+                    if (wasReplacement && Array.isArray(targetItem.replacementUnitsMeta) && targetItem.replacementUnitsMeta.length > 0) {
+                        const filteredByRetNo = targetItem.replacementUnitsMeta.filter(
+                            (m) => m?.returnNo !== returnDoc.returnNo
                         );
-                        updatedItem.replacementImeis = (
-                            Array.isArray(targetItem.replacementImeis) ? targetItem.replacementImeis : []
-                        ).filter((im) => !removedRepKeys.has(getImeiLowerKey(im)));
+                        saleItems[targetIdx] = {
+                            ...targetItem,
+                            replacementUnitsMeta: filteredByRetNo
+                        };
                     }
+                }
 
-                    saleItems[targetIdx] = updatedItem;
+                // Deterministically recompute every saleItem's state from remaining `nextSaleReturns`
+                for (let idx = 0; idx < saleItems.length; idx++) {
+                    const summary = deriveSaleItemReturnSummary(saleItems[idx], idx, nextSaleReturns);
+                    saleItems[idx] = {
+                        ...saleItems[idx],
+                        returnedQuantity: summary.netRefundedQty,
+                        replacedQuantity: summary.replacedQty,
+                        returnedImeis: summary.allReturnedImeis,
+                        replacementImeis: summary.allReplacementImeis,
+                        returnStatus: summary.itemReturnStatus
+                    };
                 }
 
                 const creditToReverse = Number(returnDoc.refundCreditAmount ?? returnDoc.refundAmount) || 0;
@@ -2464,16 +2829,7 @@ const deleteReturn = async (req, res) => {
                 const paidAmount = round2(Math.max(0, Number(sale.paidAmount) || 0));
                 const newPaymentStatus = newDueAmount === 0 ? 'paid' : (paidAmount > 0 ? 'partial' : 'due');
 
-                const allZeroReturned = saleItems.every((it) => (Number(it.returnedQuantity) || 0) <= 0);
-                const allFullyReturned = saleItems.length > 0 && saleItems.every(
-                    (it) => (Number(it.returnedQuantity) || 0) >= Math.max(1, Number(it.quantity) || 1)
-                );
-                const newReturnStatus =
-                    allZeroReturned && nextSaleReturns.length === 0
-                        ? 'none'
-                        : allFullyReturned
-                          ? 'fully_returned'
-                          : 'partial';
+                const newReturnStatus = deriveSaleOverallReturnStatus(saleItems, nextSaleReturns);
 
                 const prodIdObjs = [
                     ...new Set(

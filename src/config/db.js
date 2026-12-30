@@ -27,6 +27,7 @@ function getCollections() {
             damagedItemCollection: db.collection("damagedItems"),
             supplierCollection: db.collection("suppliers"),
             supplierPaymentCollection: db.collection("supplierPayments"),
+            retailerCollection: db.collection("retailers"),
             salesCollection: db.collection('sales'),
             userCollection: db.collection("user"),
             accountCollection: db.collection("account"),

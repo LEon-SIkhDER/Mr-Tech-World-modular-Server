@@ -2158,17 +2158,27 @@ const deleteSale = async (req, res) => {
             const vIdx = findMatchingVariantIndex(product.variants, soldItem);
             if (vIdx === -1) continue;
 
-            const returnedImeiSet = new Set(
-                (Array.isArray(soldItem.returnedImeis) ? soldItem.returnedImeis : [])
-                    .map(getImeiLowerKey)
-                    .filter(Boolean)
-            );
-            const imeisToRestore = (Array.isArray(soldItem.imeis) ? soldItem.imeis : [])
+            const returnedCounts = new Map();
+            for (const ri of (Array.isArray(soldItem.returnedImeis) ? soldItem.returnedImeis : [])) {
+                const k = getImeiLowerKey(ri);
+                if (k) returnedCounts.set(k, (returnedCounts.get(k) || 0) + 1);
+            }
+            const issuedImeisPool = [
+                ...(Array.isArray(soldItem.imeis) ? soldItem.imeis : []),
+                ...(Array.isArray(soldItem.replacementImeis) ? soldItem.replacementImeis : [])
+            ];
+            const imeisToRestore = issuedImeisPool
                 .map(normalizeImeiObj)
                 .filter((im) => {
                     if (!im) return false;
                     const k = getImeiLowerKey(im);
-                    return k && !returnedImeiSet.has(k);
+                    if (!k) return false;
+                    const rem = returnedCounts.get(k) || 0;
+                    if (rem > 0) {
+                        returnedCounts.set(k, rem - 1);
+                        return false;
+                    }
+                    return true;
                 });
 
             product.variants[vIdx] = restoreDeletedSaleVariant(

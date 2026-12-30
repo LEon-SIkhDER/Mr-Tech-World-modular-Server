@@ -7,6 +7,7 @@ function ensureIndexes({
     damagedItemCollection,
     supplierCollection,
     supplierPaymentCollection,
+    retailerCollection,
     salesCollection,
     signupTokenCollection
 }) {
@@ -19,6 +20,13 @@ function ensureIndexes({
     salesCollection.createIndex({ paymentMethod: 1 }).catch(() => { });
     salesCollection.createIndex({ totalPayable: 1 }).catch(() => { });
     salesCollection.createIndex({ priceType: 1 }).catch(() => { });
+    salesCollection.createIndex({ priceType: 1, "customer.name": 1, saleDate: -1 }).catch(() => { });
+
+    if (retailerCollection) {
+        retailerCollection.createIndex({ nameLower: 1 }, { unique: true }).catch(err => console.error("Error creating retailers nameLower index:", err));
+        retailerCollection.createIndex({ name: 1 }).catch(() => { });
+        retailerCollection.createIndex({ createdAt: -1 }).catch(() => { });
+    }
 
     // Category & Product indexes for fast relational lookup and sort
     productCollection.createIndex({ status: 1 }).catch(() => { });

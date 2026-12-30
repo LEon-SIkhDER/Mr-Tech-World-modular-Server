@@ -27,6 +27,82 @@ function isReservedWalkInName(nameLower) {
     return !nameLower || nameLower === 'walk-in customer' || nameLower === 'walk in customer';
 }
 
+function formatRetailerCode(num) {
+    return `R${String(Math.max(1, Number(num) || 1)).padStart(5, '0')}`;
+}
+
+async function getMaxRetailerCodeNumber(retailerCollection) {
+    const codedDocs = await retailerCollection
+        .find(
+            { retailerCode: { $type: 'string', $ne: '' } },
+            { projection: { retailerCode: 1 } }
+        )
+        .toArray();
+    let maxNum = 0;
+    for (const d of codedDocs) {
+        const m = /^R(\d+)$/i.exec(String(d.retailerCode || '').trim());
+        if (m) {
+            const n = Number(m[1]);
+            if (Number.isFinite(n) && n > maxNum) maxNum = n;
+        }
+    }
+    return maxNum;
+}
+
+async function generateNextRetailerCode(retailerCollection) {
+    let candidateNum = (await getMaxRetailerCodeNumber(retailerCollection)) + 1;
+    while (true) {
+        const candidate = formatRetailerCode(candidateNum);
+        const existing = await retailerCollection.findOne(
+            { retailerCode: candidate },
+            { projection: { _id: 1 } }
+        );
+        if (!existing) return candidate;
+        candidateNum += 1;
+    }
+}
+
+async function ensureAllRetailerCodes(retailerCollection) {
+    const missing = await retailerCollection
+        .find(
+            {
+                $or: [
+                    { retailerCode: { $exists: false } },
+                    { retailerCode: null },
+                    { retailerCode: '' }
+                ]
+            },
+            { projection: { _id: 1 } }
+        )
+        .sort({ createdAt: 1, _id: 1 })
+        .toArray();
+
+    if (missing.length === 0) return;
+
+    let nextNum = (await getMaxRetailerCodeNumber(retailerCollection)) + 1;
+    const ops = missing.map((doc) => {
+        const code = formatRetailerCode(nextNum);
+        nextNum += 1;
+        return {
+            updateOne: {
+                filter: {
+                    _id: doc._id,
+                    $or: [
+                        { retailerCode: { $exists: false } },
+                        { retailerCode: null },
+                        { retailerCode: '' }
+                    ]
+                },
+                update: { $set: { retailerCode: code } }
+            }
+        };
+    });
+
+    if (ops.length > 0) {
+        await retailerCollection.bulkWrite(ops, { ordered: false });
+    }
+}
+
 function buildRetailSaleMatchForName(canonicalName) {
     const clean = normalizeRetailerName(canonicalName);
     const exactNameRegex = new RegExp(`^\\s*${escapeRegex(clean)}\\s*$`, 'i');
@@ -185,6 +261,7 @@ async function syncRetailersFromExistingSales(salesCollection, retailerCollectio
         const now = new Date();
         const toInsert = [];
         const seenInBatch = new Set();
+        let nextCodeNum = (await getMaxRetailerCodeNumber(retailerCollection)) + 1;
 
         for (const c of candidates) {
             if (existingSet.has(c.nameLower) || seenInBatch.has(c.nameLower)) continue;
@@ -193,12 +270,14 @@ async function syncRetailersFromExistingSales(salesCollection, retailerCollectio
             toInsert.push({
                 name: c.name,
                 nameLower: c.nameLower,
+                retailerCode: formatRetailerCode(nextCodeNum),
                 phone: c.phone,
                 address: '',
                 notes: '',
                 createdAt: Number.isNaN(createdAt.getTime()) ? now : createdAt,
                 updatedAt: now
             });
+            nextCodeNum += 1;
         }
 
         if (toInsert.length > 0) {
@@ -208,6 +287,7 @@ async function syncRetailersFromExistingSales(salesCollection, retailerCollectio
                 }
             });
         }
+        await ensureAllRetailerCodes(retailerCollection);
     } catch (err) {
         console.error("Error syncing retailers from existing retail sales:", err);
     }
@@ -223,11 +303,11 @@ const getRetailerNames = async (req, res) => {
         const query = {};
         if (searchQuery) {
             const regex = new RegExp(escapeRegex(searchQuery), 'i');
-            query.$or = [{ name: regex }, { phone: regex }];
+            query.$or = [{ name: regex }, { phone: regex }, { retailerCode: regex }];
         }
 
         const result = await retailerCollection
-            .find(query, { projection: { _id: 1, name: 1, phone: 1 } })
+            .find(query, { projection: { _id: 1, name: 1, phone: 1, retailerCode: 1 } })
             .sort({ nameLower: 1, name: 1 })
             .toArray();
 
@@ -260,6 +340,9 @@ const ensureRetailer = async (req, res) => {
         const existing = await retailerCollection.findOne({ nameLower });
         if (existing) {
             const patch = {};
+            if (!existing.retailerCode) {
+                patch.retailerCode = await generateNextRetailerCode(retailerCollection);
+            }
             if (!existing.phone && cleanPhone) patch.phone = cleanPhone;
             if (!existing.address && cleanAddress) patch.address = cleanAddress;
             if (!existing.notes && cleanNotes) patch.notes = cleanNotes;
@@ -281,9 +364,11 @@ const ensureRetailer = async (req, res) => {
             });
         }
 
+        const retailerCode = await generateNextRetailerCode(retailerCollection);
         const doc = {
             name: cleanName,
             nameLower,
+            retailerCode,
             phone: cleanPhone,
             address: cleanAddress,
             notes: cleanNotes,
@@ -340,9 +425,11 @@ const createRetailer = async (req, res) => {
         }
 
         const now = new Date();
+        const retailerCode = await generateNextRetailerCode(retailerCollection);
         const doc = {
             name: cleanName,
             nameLower,
+            retailerCode,
             phone: String(req.body?.phone || '').trim(),
             address: String(req.body?.address || '').trim(),
             notes: String(req.body?.notes || '').trim(),
@@ -499,7 +586,7 @@ const getRetailers = async (req, res) => {
         let filtered = enriched;
         if (searchQuery) {
             filtered = filtered.filter((r) =>
-                `${r.name || ''} ${r.phone || ''} ${r.address || ''} ${r.notes || ''}`
+                `${r.name || ''} ${r.retailerCode || ''} ${r.phone || ''} ${r.address || ''} ${r.notes || ''}`
                     .toLowerCase()
                     .includes(searchQuery)
             );
@@ -551,9 +638,13 @@ const getRetailerDetails = async (req, res) => {
             return res.status(400).send({ success: false, message: "Invalid retailer ID format" });
         }
 
-        const retailer = await retailerCollection.findOne({ _id: new ObjectId(id) });
+        let retailer = await retailerCollection.findOne({ _id: new ObjectId(id) });
         if (!retailer) {
             return res.status(404).send({ success: false, message: "Retailer not found" });
+        }
+        if (!retailer.retailerCode) {
+            await ensureAllRetailerCodes(retailerCollection);
+            retailer = (await retailerCollection.findOne({ _id: new ObjectId(id) })) || retailer;
         }
 
         const searchQuery = String(req.query.search || '').trim().toLowerCase();
@@ -1044,9 +1135,13 @@ const collectRetailerDue = async (req, res) => {
             return res.status(400).send({ success: false, message: "Invalid retailer ID format" });
         }
 
-        const retailer = await retailerCollection.findOne({ _id: new ObjectId(id) });
+        let retailer = await retailerCollection.findOne({ _id: new ObjectId(id) });
         if (!retailer) {
             return res.status(404).send({ success: false, message: "Retailer not found" });
+        }
+        if (!retailer.retailerCode) {
+            await ensureAllRetailerCodes(retailerCollection);
+            retailer = (await retailerCollection.findOne({ _id: new ObjectId(id) })) || retailer;
         }
 
         const rawAmount = req.body?.amount;

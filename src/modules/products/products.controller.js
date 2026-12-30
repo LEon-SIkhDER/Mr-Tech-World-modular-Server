@@ -36,7 +36,11 @@ const getProducts = async (req, res) => {
                     { name: searchRegex },
                     { brand: searchRegex },
                     { model: searchRegex },
-                    { "variants.barcode": searchRegex }
+                    { barcode: searchRegex },
+                    { "variants.barcode": searchRegex },
+                    { "variants.imeis.imei1": searchRegex },
+                    { "variants.imeis.imei2": searchRegex },
+                    { "variants.imeis": searchRegex }
                 ]
             });
         }

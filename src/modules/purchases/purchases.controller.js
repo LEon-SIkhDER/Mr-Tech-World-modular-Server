@@ -11,6 +11,7 @@ const {
     resolveDhakaBusinessDate,
     buildDhakaDateRange
 } = require('../../utils/dateRange');
+const { formatDhakaDateStr } = require('../returns/returns.controller');
 
 const roundMoney = (v) => Math.round((Number(v) || 0) * 100) / 100;
 
@@ -478,7 +479,13 @@ const deletePurchase = async (req, res) => {
 };
 
 const createPurchase = async (req, res) => {
-    const { productCollection, purchaseCollection, supplierPaymentCollection } = getCollections();
+    const {
+        productCollection,
+        purchaseCollection,
+        supplierPaymentCollection,
+        returnCollection,
+        salesCollection
+    } = getCollections();
 
     try {
         const data = req.body;
@@ -562,27 +569,205 @@ const createPurchase = async (req, res) => {
         );
         data.variants = purchasedVariants;
 
+        // 4b. Step 3 Replacement Take-Back Integration (consumes strictly `sent_to_supplier` records FIFO)
+        const anyTakeBackRequested = purchasedVariants.some(
+            (v) => v.takeBackReplacement === true && (Number(v.quantity) || 0) > 0
+        );
+        const consumedReturnEntries = []; // { returnDoc, takeQty, prevUnitCost, shareSendingCost, newUnitPrice, repImeisSlice }
+
+        if (anyTakeBackRequested && data.productId && ObjectId.isValid(data.productId) && !data.isExchange) {
+            const prodIdStr = String(data.productId);
+            const sentAndConds = [
+                { status: 'sent_to_supplier' },
+                {
+                    $or: [
+                        { productIdStr: prodIdStr },
+                        { productId: new ObjectId(prodIdStr) }
+                    ]
+                }
+            ];
+
+            const supOr = [];
+            if (supplierId) {
+                supOr.push({ supplierId }, { supplierIdStr: supplierId.toString() });
+            }
+            if (supplierName) {
+                const escapedSup = supplierName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                supOr.push({ supplierName: new RegExp(`^${escapedSup}$`, 'i') });
+            }
+            if (supOr.length > 0) {
+                sentAndConds.push({ $or: supOr });
+            }
+
+            const sentReturnDocs = await returnCollection
+                .find({ $and: sentAndConds })
+                .sort({ 'supplierDispatch.sentAt': 1, createdAt: 1 })
+                .toArray();
+
+            const workingPool = sentReturnDocs.map((doc) => ({
+                doc,
+                remPendingQty: Math.max(1, Number(doc.pendingQuantity ?? doc.quantity) || 1),
+                remSendingCost: Math.round(Math.max(0, Number(doc.remainingSendingCost ?? doc.sendingCost) || 0)),
+                prevUnitCost: Number(doc.unitPurchasePrice || doc.unitCostPrice) || 0
+            }));
+
+            const isSimpleIncoming = data.productType === 'simple' || purchasedVariants.length === 1;
+
+            for (let vIdx = 0; vIdx < purchasedVariants.length; vIdx++) {
+                const v = purchasedVariants[vIdx];
+                if (v.takeBackReplacement !== true) continue;
+                const vQty = Math.max(0, Number(v.quantity) || 0);
+                if (vQty <= 0) continue;
+
+                const vVarId = String(v.variantId || '').trim();
+                const vBar = String(v.barcode || '').trim().toLowerCase();
+                const vTitle = String(v.title || '').trim().toLowerCase();
+
+                const matchingPool = workingPool.filter((entry) => {
+                    if (entry.remPendingQty <= 0) return false;
+                    const r = entry.doc;
+                    if (vVarId && r.variantId && String(r.variantId).trim() === vVarId) return true;
+                    if (vBar && r.barcode && String(r.barcode).trim().toLowerCase() === vBar) return true;
+                    if (vTitle && r.variantTitle && String(r.variantTitle).trim().toLowerCase() === vTitle) return true;
+                    if (isSimpleIncoming && (vTitle === 'standard' || vTitle === 'standard item' || !vTitle)) return true;
+                    return false;
+                });
+
+                const requestedCap = v.requestedReplacementQty !== undefined && v.requestedReplacementQty !== null
+                    ? Math.max(0, Math.min(vQty, Number(v.requestedReplacementQty) || 0))
+                    : vQty;
+
+                let need = requestedCap;
+                let repQty = 0;
+                let alreadyPaidCredit = 0;
+                let returnSendingExtraCost = 0;
+                const variantConsumed = [];
+                const settledNos = [];
+
+                for (const entry of matchingPool) {
+                    if (need <= 0) break;
+                    if (entry.remPendingQty <= 0) continue;
+                    const takeQty = Math.min(need, entry.remPendingQty);
+                    const shareSending = takeQty >= entry.remPendingQty
+                        ? entry.remSendingCost
+                        : Math.round((entry.remSendingCost * takeQty) / entry.remPendingQty);
+
+                    entry.remPendingQty -= takeQty;
+                    entry.remSendingCost = Math.max(0, entry.remSendingCost - shareSending);
+                    need -= takeQty;
+
+                    repQty += takeQty;
+                    alreadyPaidCredit = roundMoney(alreadyPaidCredit + takeQty * entry.prevUnitCost);
+                    returnSendingExtraCost += shareSending;
+                    if (entry.doc.returnNo) settledNos.push(entry.doc.returnNo);
+
+                    variantConsumed.push({
+                        returnDoc: entry.doc,
+                        takeQty,
+                        prevUnitCost: entry.prevUnitCost,
+                        shareSendingCost: shareSending
+                    });
+                }
+
+                if (repQty > 0) {
+                    const isUnlocked = Boolean(v.isPriceUnlocked);
+                    if (!isUnlocked && alreadyPaidCredit > 0) {
+                        v.purchasePrice = roundMoney(alreadyPaidCredit / repQty);
+                    }
+                    const effectiveUnitPrice = Number(v.purchasePrice) || 0;
+                    const newBuyQty = Math.max(0, vQty - repQty);
+                    const repPriceDiff = roundMoney(repQty * effectiveUnitPrice - alreadyPaidCredit);
+
+                    v.replacementQty = repQty;
+                    v.newPurchaseQty = newBuyQty;
+                    v.alreadyPaidCredit = alreadyPaidCredit;
+                    v.isPriceUnlocked = isUnlocked;
+                    v.priceDiffAmount = repPriceDiff;
+                    v.returnSendingExtraCost = returnSendingExtraCost;
+                    v.settledReturnNos = settledNos;
+
+                    // Slice replacement IMEIs sequentially across consumed return docs
+                    const vImeis = Array.isArray(v.imeis) ? v.imeis : [];
+                    let imeiCursor = 0;
+                    for (const vc of variantConsumed) {
+                        const slice = vImeis.slice(imeiCursor, imeiCursor + vc.takeQty);
+                        imeiCursor += slice.length;
+                        consumedReturnEntries.push({
+                            ...vc,
+                            newUnitPrice: effectiveUnitPrice,
+                            repImeisSlice: slice
+                        });
+                    }
+                }
+            }
+        }
+
         let totalQty = 0;
-        let subtotal = 0;
+        let grossGoodsValue = 0;
+        let totalReplacementCredit = 0;
+        let totalReplacementUnits = 0;
+        let totalReplacementPriceDiff = 0;
+        let totalReplacementSendingExtra = 0;
+        const allSettledReturnNos = [];
         let totalImeis = 0;
 
         for (const v of purchasedVariants) {
             const q = Number(v.quantity) || 0;
             const p = Number(v.purchasePrice) || 0;
             totalQty += q;
-            subtotal += q * p;
+            grossGoodsValue = roundMoney(grossGoodsValue + q * p);
+            if ((Number(v.replacementQty) || 0) > 0) {
+                totalReplacementUnits += Number(v.replacementQty) || 0;
+                totalReplacementCredit = roundMoney(totalReplacementCredit + (Number(v.alreadyPaidCredit) || 0));
+                totalReplacementPriceDiff = roundMoney(totalReplacementPriceDiff + (Number(v.priceDiffAmount) || 0));
+                totalReplacementSendingExtra += Math.round(Math.max(0, Number(v.returnSendingExtraCost) || 0));
+                if (Array.isArray(v.settledReturnNos)) {
+                    allSettledReturnNos.push(...v.settledReturnNos);
+                }
+            }
             if (Array.isArray(v.imeis)) {
                 totalImeis += v.imeis.length;
             }
         }
 
+        const hasSupplierReplacement = totalReplacementUnits > 0;
         const shippingCost = Number(data.shippingCost) || 0;
         const extraCost = Number(data.extraCost) || 0;
         const includeShippingInTotal = data.includeShippingInTotal === true;
         const includeExtraInTotal = data.includeExtraInTotal === true;
-        const totalCost = data.totalCost !== undefined && data.totalCost !== ''
-            ? Number(data.totalCost)
-            : subtotal + (includeShippingInTotal ? shippingCost : 0) + (includeExtraInTotal ? extraCost : 0);
+
+        let subtotal = grossGoodsValue;
+        let totalCost;
+        let leftoverSupplierCredit = 0;
+
+        if (hasSupplierReplacement) {
+            const rawSubtotalPayable = roundMoney(grossGoodsValue - totalReplacementCredit);
+            const rawTotalCost = roundMoney(
+                rawSubtotalPayable +
+                (includeShippingInTotal ? shippingCost : 0) +
+                (includeExtraInTotal ? extraCost : 0)
+            );
+            if (rawTotalCost >= 0) {
+                subtotal = roundMoney(Math.max(0, rawSubtotalPayable));
+                totalCost = rawTotalCost;
+            } else {
+                subtotal = 0;
+                totalCost = 0;
+                leftoverSupplierCredit = roundMoney(Math.abs(rawTotalCost));
+            }
+            data.hasSupplierReplacement = true;
+            data.grossGoodsValue = grossGoodsValue;
+            data.replacementUnitsCount = totalReplacementUnits;
+            data.replacementCreditApplied = totalReplacementCredit;
+            data.replacementPriceDiff = totalReplacementPriceDiff;
+            data.replacementSendingExtraCost = totalReplacementSendingExtra;
+            data.settledReturnNos = [...new Set(allSettledReturnNos)];
+            data.leftoverSupplierCredit = leftoverSupplierCredit;
+        } else {
+            totalCost = data.totalCost !== undefined && data.totalCost !== ''
+                ? Number(data.totalCost)
+                : subtotal + (includeShippingInTotal ? shippingCost : 0) + (includeExtraInTotal ? extraCost : 0);
+        }
 
         const totalExtraPool = calcPurchaseExtraPool({
             isExchange: data.isExchange,
@@ -608,9 +793,12 @@ const createPurchase = async (req, res) => {
         data.totalImeis = totalImeis;
 
         // 5. Payment, Due, and Multi-Installment Tracking
-        const paidAmount = data.paidAmount !== undefined && data.paidAmount !== ''
+        const rawPaidAmount = data.paidAmount !== undefined && data.paidAmount !== ''
             ? Math.max(0, Number(data.paidAmount))
             : totalCost;
+        const paidAmount = hasSupplierReplacement && totalCost === 0
+            ? 0
+            : Math.min(totalCost, rawPaidAmount);
         const dueAmount = Math.round(Math.max(0, totalCost - paidAmount) * 100) / 100;
         const paymentStatus = dueAmount <= 0 ? "paid" : (paidAmount > 0 ? "partial" : "due");
         const paymentMethod = data.paymentMethod || (purchaseType === "exchange" ? "Exchange" : "Cash");
@@ -721,22 +909,83 @@ const createPurchase = async (req, res) => {
                 const incomingImeis = Array.isArray(incoming.imeis) ? incoming.imeis : [];
 
                 const incomingAllocatedExtra = Math.round(Math.max(0, Number(incoming.allocatedExtraCost) || 0));
+                const repQty = Math.max(0, Math.min(incomingQty, Number(incoming.replacementQty) || 0));
+                const newBuyQty = Math.max(0, incomingQty - repQty);
+                const returnSendingExtraCost = Math.round(Math.max(0, Number(incoming.returnSendingExtraCost) || 0));
 
-                const newBatch = {
-                    batchId: incoming.batchId || new ObjectId().toString(),
-                    invoiceNo: data.invoiceNo || (purchaseType === "exchange" ? data.exchangeNo : "") || "",
-                    supplierId: supplierId || null,
-                    supplierName: supplierName,
-                    supplierType: supplierType,
-                    purchasePrice: incomingPrice,
-                    allocatedExtraCost: incomingAllocatedExtra,
-                    remainingExtraCost: incomingQty > 0 ? incomingAllocatedExtra : 0,
-                    receivedQuantity: incomingQty,
-                    remainingQuantity: incomingQty,
-                    imeis: incomingImeis,
-                    purchaseDate: purchaseDateObj,
-                    createdAt: now
-                };
+                const incomingBatches = [];
+                if (repQty > 0 && newBuyQty > 0) {
+                    const repPurchaseExtra = Math.round((incomingAllocatedExtra * repQty) / incomingQty);
+                    const newPurchaseExtra = Math.max(0, incomingAllocatedExtra - repPurchaseExtra);
+                    const repTotalExtra = repPurchaseExtra + returnSendingExtraCost;
+
+                    incomingBatches.push({
+                        batchId: `${incoming.batchId || new ObjectId().toString()}-REP`,
+                        invoiceNo: data.invoiceNo || (incoming.settledReturnNos?.[0] ? `${incoming.settledReturnNos[0]} (REPLACE)` : 'SUP-REPLACE'),
+                        supplierId: supplierId || null,
+                        supplierName: supplierName,
+                        supplierType: 'supplier_replacement',
+                        purchasePrice: incomingPrice,
+                        allocatedExtraCost: repTotalExtra,
+                        remainingExtraCost: repTotalExtra,
+                        returnSendingExtraCost,
+                        receivedQuantity: repQty,
+                        remainingQuantity: repQty,
+                        imeis: incomingImeis.slice(0, repQty),
+                        purchaseDate: purchaseDateObj,
+                        createdAt: now
+                    });
+
+                    incomingBatches.push({
+                        batchId: incoming.batchId || new ObjectId().toString(),
+                        invoiceNo: data.invoiceNo || (purchaseType === "exchange" ? data.exchangeNo : "") || "",
+                        supplierId: supplierId || null,
+                        supplierName: supplierName,
+                        supplierType: supplierType,
+                        purchasePrice: incomingPrice,
+                        allocatedExtraCost: newPurchaseExtra,
+                        remainingExtraCost: newPurchaseExtra,
+                        receivedQuantity: newBuyQty,
+                        remainingQuantity: newBuyQty,
+                        imeis: incomingImeis.slice(repQty),
+                        purchaseDate: purchaseDateObj,
+                        createdAt: now
+                    });
+                } else if (repQty > 0) {
+                    const repTotalExtra = incomingAllocatedExtra + returnSendingExtraCost;
+                    incomingBatches.push({
+                        batchId: incoming.batchId || new ObjectId().toString(),
+                        invoiceNo: data.invoiceNo || (incoming.settledReturnNos?.[0] ? `${incoming.settledReturnNos[0]} (REPLACE)` : 'SUP-REPLACE'),
+                        supplierId: supplierId || null,
+                        supplierName: supplierName,
+                        supplierType: 'supplier_replacement',
+                        purchasePrice: incomingPrice,
+                        allocatedExtraCost: repTotalExtra,
+                        remainingExtraCost: repTotalExtra,
+                        returnSendingExtraCost,
+                        receivedQuantity: incomingQty,
+                        remainingQuantity: incomingQty,
+                        imeis: incomingImeis,
+                        purchaseDate: purchaseDateObj,
+                        createdAt: now
+                    });
+                } else if (incomingQty > 0) {
+                    incomingBatches.push({
+                        batchId: incoming.batchId || new ObjectId().toString(),
+                        invoiceNo: data.invoiceNo || (purchaseType === "exchange" ? data.exchangeNo : "") || "",
+                        supplierId: supplierId || null,
+                        supplierName: supplierName,
+                        supplierType: supplierType,
+                        purchasePrice: incomingPrice,
+                        allocatedExtraCost: incomingAllocatedExtra,
+                        remainingExtraCost: incomingAllocatedExtra,
+                        receivedQuantity: incomingQty,
+                        remainingQuantity: incomingQty,
+                        imeis: incomingImeis,
+                        purchaseDate: purchaseDateObj,
+                        createdAt: now
+                    });
+                }
 
                 const incomingVariantId = (incoming.variantId || "").trim();
                 const matchIndex = updatedVariants.findIndex((v) => {
@@ -779,8 +1028,8 @@ const createPurchase = async (req, res) => {
                             createdAt: new Date()
                         });
                     }
-                    if (incomingQty > 0) {
-                        existingBatches.push(newBatch);
+                    if (incomingBatches.length > 0) {
+                        existingBatches.push(...incomingBatches);
                     }
 
                     const seen = new Set();
@@ -834,7 +1083,7 @@ const createPurchase = async (req, res) => {
                         retailPrice: Number(incoming.retailPrice) || 0,
                         mrp: Number(incoming.mrp) || 0,
                         quantity: incomingQty,
-                        batches: incomingQty > 0 ? [newBatch] : [],
+                        batches: incomingBatches,
                         imeis: incomingImeis,
                         createdAt: new Date(),
                         updatedAt: new Date()
@@ -843,14 +1092,187 @@ const createPurchase = async (req, res) => {
             }
 
             const hasImeiUpdate = data.hasImei === true ? { hasImei: true } : {};
+            const nextTotalStock = updatedVariants.reduce(
+                (sum, v) => sum + (Number(v.quantity) || 0),
+                0
+            );
 
             await productCollection.updateOne(productQuery, {
                 $set: {
                     variants: updatedVariants,
+                    quantity: nextTotalStock,
                     ...hasImeiUpdate,
                     updatedAt: new Date()
                 }
             });
+        }
+
+        // 7b. Apply leftover supplier credit FIFO across supplier's open unpaid purchases (when unlocked price < prev paid)
+        let supplierCreditAppliedToDues = 0;
+        if (leftoverSupplierCredit > 0 && result?.insertedId && (supplierId || supplierName)) {
+            let remCredit = leftoverSupplierCredit;
+            const supOr = [];
+            if (supplierId) {
+                supOr.push(
+                    { supplierId },
+                    { supplierId: supplierId.toString() },
+                    { "supplier.supplierId": supplierId },
+                    { "supplier.supplierId": supplierId.toString() }
+                );
+            }
+            if (supplierName) {
+                const escapedSup = supplierName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const supRegex = new RegExp(`^${escapedSup}$`, 'i');
+                supOr.push({ supplierName: supRegex }, { supplier: supRegex }, { "supplier.name": supRegex });
+            }
+            if (supOr.length > 0) {
+                const unpaidPurchases = await purchaseCollection
+                    .find({
+                        $and: [
+                            { _id: { $ne: result.insertedId } },
+                            { $or: supOr },
+                            { isExchange: { $ne: true } },
+                            { purchaseType: { $ne: "exchange" } },
+                            { dueAmount: { $gt: 0 } }
+                        ]
+                    })
+                    .sort({ purchaseDate: 1, createdAt: 1, _id: 1 })
+                    .toArray();
+
+                for (const up of unpaidPurchases) {
+                    if (remCredit <= 0) break;
+                    const upDue = roundMoney(Math.max(0, Number(up.dueAmount) || 0));
+                    if (upDue <= 0) continue;
+                    const applyAmt = roundMoney(Math.min(upDue, remCredit));
+                    const nextDue = roundMoney(Math.max(0, upDue - applyAmt));
+                    const upPaid = roundMoney(Math.max(0, Number(up.paidAmount) || 0));
+                    const nextStatus = nextDue === 0 ? "paid" : (upPaid > 0 ? "partial" : "due");
+                    await purchaseCollection.updateOne(
+                        { _id: up._id },
+                        {
+                            $set: {
+                                dueAmount: nextDue,
+                                dueAdjusted: roundMoney((Number(up.dueAdjusted) || 0) + applyAmt),
+                                refundAmount: roundMoney((Number(up.refundAmount) || 0) + applyAmt),
+                                paymentStatus: nextStatus,
+                                updatedAt: now
+                            }
+                        }
+                    );
+                    supplierCreditAppliedToDues = roundMoney(supplierCreditAppliedToDues + applyAmt);
+                    remCredit = roundMoney(Math.max(0, remCredit - applyAmt));
+                }
+
+                await purchaseCollection.updateOne(
+                    { _id: result.insertedId },
+                    {
+                        $set: {
+                            supplierCreditAppliedToDues,
+                            unappliedSupplierCredit: remCredit
+                        }
+                    }
+                );
+            }
+        }
+
+        // 7c. Settle consumed `sent_to_supplier` return records & sync linked sales
+        if (consumedReturnEntries.length > 0 && result?.insertedId) {
+            const resolvedDateStr = formatDhakaDateStr(now);
+            const saleSyncMap = new Map(); // saleIdStr -> [{ returnNo, status, supplierResolution }]
+
+            for (const item of consumedReturnEntries) {
+                const { returnDoc, takeQty, prevUnitCost, shareSendingCost, newUnitPrice, repImeisSlice } = item;
+                const liveDoc = await returnCollection.findOne({ _id: returnDoc._id });
+                if (!liveDoc || liveDoc.status !== 'sent_to_supplier') continue;
+
+                const curPending = Math.max(1, Number(liveDoc.pendingQuantity ?? liveDoc.quantity) || 1);
+                const actualTake = Math.min(takeQty, curPending);
+                const remPending = Math.max(0, curPending - actualTake);
+                const curRemSending = Math.round(Math.max(0, Number(liveDoc.remainingSendingCost ?? liveDoc.sendingCost) || 0));
+                const nextRemSending = Math.max(0, curRemSending - shareSendingCost);
+                const priceDiff = roundMoney((newUnitPrice - prevUnitCost) * actualTake);
+
+                const resolutionPayload = {
+                    resolutionType: 'replace',
+                    resolvedVia: 'new_purchase',
+                    purchaseId: result.insertedId,
+                    purchaseInvoiceNo: data.invoiceNo || '',
+                    resolvedAt: now,
+                    resolvedDateStr,
+                    quantityTaken: actualTake,
+                    prevUnitPurchasePrice: prevUnitCost,
+                    newUnitPurchasePrice: newUnitPrice,
+                    priceDiffAmount: priceDiff,
+                    sendingCostApplied: shareSendingCost,
+                    replacementImeis: repImeisSlice,
+                    reason: `Received via purchase${data.invoiceNo ? ` #${data.invoiceNo}` : ''}`
+                };
+
+                if (remPending === 0) {
+                    await returnCollection.updateOne(
+                        { _id: liveDoc._id },
+                        {
+                            $set: {
+                                status: 'settled_with_supplier',
+                                pendingQuantity: 0,
+                                pendingImeis: [],
+                                remainingSendingCost: 0,
+                                resolutionProfitDelta: 0,
+                                supplierResolution: resolutionPayload,
+                                updatedAt: now
+                            }
+                        }
+                    );
+                    if (liveDoc.saleId && ObjectId.isValid(liveDoc.saleId)) {
+                        const sKey = liveDoc.saleId.toString();
+                        if (!saleSyncMap.has(sKey)) saleSyncMap.set(sKey, []);
+                        saleSyncMap.get(sKey).push({
+                            returnNo: liveDoc.returnNo,
+                            status: 'settled_with_supplier',
+                            supplierResolution: resolutionPayload
+                        });
+                    }
+                } else {
+                    const existingPendingImeis = Array.isArray(liveDoc.pendingImeis) && liveDoc.pendingImeis.length > 0
+                        ? liveDoc.pendingImeis
+                        : (Array.isArray(liveDoc.imeis) ? liveDoc.imeis : []);
+                    const nextPendingImeis = existingPendingImeis.slice(actualTake);
+                    await returnCollection.updateOne(
+                        { _id: liveDoc._id },
+                        {
+                            $set: {
+                                status: 'sent_to_supplier',
+                                pendingQuantity: remPending,
+                                pendingImeis: nextPendingImeis,
+                                remainingSendingCost: nextRemSending,
+                                updatedAt: now
+                            },
+                            $push: {
+                                partialResolutions: resolutionPayload
+                            }
+                        }
+                    );
+                }
+            }
+
+            for (const [sKey, updates] of saleSyncMap.entries()) {
+                const sale = await salesCollection.findOne({ _id: new ObjectId(sKey) });
+                if (!sale) continue;
+                const updateByNo = new Map(updates.map((u) => [u.returnNo, u]));
+                const nextSaleReturns = (Array.isArray(sale.returns) ? sale.returns : []).map((sr) => {
+                    const hit = updateByNo.get(sr.returnNo || sr.returnId);
+                    if (!hit) return sr;
+                    return {
+                        ...sr,
+                        status: hit.status,
+                        supplierResolution: hit.supplierResolution
+                    };
+                });
+                await salesCollection.updateOne(
+                    { _id: sale._id },
+                    { $set: { returns: nextSaleReturns, updatedAt: now } }
+                );
+            }
         }
 
         if (isWholesaleInitialVoucher && initialVoucherNo && result?.insertedId) {

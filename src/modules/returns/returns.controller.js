@@ -8,7 +8,7 @@ const {
     findMatchingVariantIndex,
     restockVariantInventory
 } = require('../../utils/restockInventory');
-const { buildDhakaDateRange } = require('../../utils/dateRange');
+const { buildDhakaDateRange, resolveDhakaBusinessDate } = require('../../utils/dateRange');
 
 const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
 
@@ -1195,12 +1195,21 @@ const processSaleReturn = async (req, res) => {
     }
 };
 
+function generateDispatchNo() {
+    const chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    let code = '';
+    for (let i = 0; i < 5; i++) {
+        code += chars[crypto.randomInt(0, chars.length)];
+    }
+    return `SDISP-${code}`;
+}
+
 /**
  * GET /returns
  * Lists return records from `returns` collection with filtering, pagination, and KPI stats.
  */
 const getReturns = async (req, res) => {
-    const { returnCollection } = getCollections();
+    const { returnCollection, supplierCollection } = getCollections();
 
     try {
         const {
@@ -1208,6 +1217,7 @@ const getReturns = async (req, res) => {
             status,
             customerAction,
             supplierId,
+            includeUnassigned,
             productId,
             startDate,
             endDate,
@@ -1222,6 +1232,8 @@ const getReturns = async (req, res) => {
         if (status && status !== 'all') {
             if (status === 'damaged') {
                 andConditions.push({ isDamaged: true });
+            } else if (status === 'active_supplier_claim') {
+                andConditions.push({ status: { $in: ['pending_supplier_return', 'sent_to_supplier'] } });
             } else {
                 andConditions.push({ status: String(status).trim() });
             }
@@ -1235,7 +1247,21 @@ const getReturns = async (req, res) => {
             const supStr = String(supplierId).trim();
             const supOr = [{ supplierIdStr: supStr }];
             if (ObjectId.isValid(supStr)) {
-                supOr.push({ supplierId: new ObjectId(supStr) });
+                const supObjId = new ObjectId(supStr);
+                supOr.push({ supplierId: supObjId });
+                const supDoc = await supplierCollection.findOne({ _id: supObjId }, { projection: { name: 1 } });
+                if (supDoc?.name && String(supDoc.name).trim()) {
+                    const escaped = String(supDoc.name).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                    supOr.push({ supplierName: new RegExp(`^${escaped}$`, 'i') });
+                }
+            }
+            if (includeUnassigned === 'true') {
+                supOr.push(
+                    { supplierId: null },
+                    { supplierId: { $exists: false } },
+                    { supplierIdStr: '' },
+                    { supplierIdStr: { $exists: false } }
+                );
             }
             andConditions.push({ $or: supOr });
         }
@@ -1272,6 +1298,8 @@ const getReturns = async (req, res) => {
                     { 'imeis.imei1': regex },
                     { 'imeis.imei2': regex },
                     { 'replacementImeis.imei1': regex },
+                    { 'supplierDispatch.dispatchNo': regex },
+                    { 'supplierDispatch.note': regex },
                     { reason: regex }
                 ]
             });
@@ -1319,6 +1347,33 @@ const getReturns = async (req, res) => {
                         ]
                     }
                 },
+                sentToSupplierRecords: {
+                    $sum: { $cond: [{ $eq: ['$status', 'sent_to_supplier'] }, 1, 0] }
+                },
+                sentToSupplierUnits: {
+                    $sum: {
+                        $cond: [
+                            { $eq: ['$status', 'sent_to_supplier'] },
+                            { $ifNull: ['$pendingQuantity', '$quantity'] },
+                            0
+                        ]
+                    }
+                },
+                sentToSupplierCostValue: {
+                    $sum: {
+                        $cond: [
+                            { $eq: ['$status', 'sent_to_supplier'] },
+                            {
+                                $multiply: [
+                                    { $ifNull: ['$unitPurchasePrice', '$unitCostPrice', 0] },
+                                    { $ifNull: ['$pendingQuantity', '$quantity'] }
+                                ]
+                            },
+                            0
+                        ]
+                    }
+                },
+                totalSendingCost: { $sum: { $ifNull: ['$sendingCost', 0] } },
                 damagedLossUnits: {
                     $sum: { $cond: [{ $eq: ['$status', 'damaged_loss'] }, { $ifNull: ['$quantity', 0] }, 0] }
                 },
@@ -1365,6 +1420,10 @@ const getReturns = async (req, res) => {
             pendingSupplierRecords: 0,
             pendingSupplierUnits: 0,
             pendingSupplierCostValue: 0,
+            sentToSupplierRecords: 0,
+            sentToSupplierUnits: 0,
+            sentToSupplierCostValue: 0,
+            totalSendingCost: 0,
             damagedLossUnits: 0,
             damagedLossCostValue: 0,
             restockedUnits: 0,
@@ -1399,23 +1458,250 @@ const getReturns = async (req, res) => {
 };
 
 /**
- * GET /returns/pending-by-product?productId=...&supplierId=...
- * Used by New Purchase page (and Product / Supplier views) to highlight variant rows in Amber
- * and prefill previous purchase price when there are pending damaged items for that supplier + product.
+ * POST /returns/supplier-send
+ * Step 2: Dispatches one or multiple `pending_supplier_return` items to a supplier (`sent_to_supplier`),
+ * recording per-item sending/courier cost attached only to each particular product return.
+ */
+const sendToSupplier = async (req, res) => {
+    const { returnCollection, supplierCollection, salesCollection } = getCollections();
+
+    try {
+        const body = req.body || {};
+        const rawItems = Array.isArray(body.items) ? body.items : [];
+        if (rawItems.length === 0) {
+            return res.status(400).send({
+                success: false,
+                message: 'Please select at least one pending return item to send to the supplier'
+            });
+        }
+
+        // Load all requested return records
+        const seenIds = new Set();
+        const itemEntries = [];
+        for (const it of rawItems) {
+            const rawId = String(it?.returnId || it?._id || it?.returnNo || '').trim();
+            if (!rawId || seenIds.has(rawId)) continue;
+            seenIds.add(rawId);
+
+            const q = ObjectId.isValid(rawId)
+                ? { $or: [{ _id: new ObjectId(rawId) }, { returnNo: rawId }] }
+                : { returnNo: rawId };
+            const doc = await returnCollection.findOne(q);
+            if (!doc) {
+                return res.status(404).send({
+                    success: false,
+                    message: `Return record "${rawId}" not found`
+                });
+            }
+            if (doc.status !== 'pending_supplier_return') {
+                return res.status(400).send({
+                    success: false,
+                    message: `Return ${doc.returnNo} is currently "${doc.status}" and cannot be dispatched again`
+                });
+            }
+
+            const hasExplicitCost =
+                it?.sendingCost !== undefined &&
+                it?.sendingCost !== null &&
+                String(it.sendingCost).trim() !== '';
+            const explicitCost = hasExplicitCost ? Number(it.sendingCost) : null;
+            if (hasExplicitCost && (!Number.isFinite(explicitCost) || explicitCost < 0)) {
+                return res.status(400).send({
+                    success: false,
+                    message: `Invalid sending cost for return ${doc.returnNo}`
+                });
+            }
+
+            itemEntries.push({
+                doc,
+                qty: Math.max(1, Number(doc.pendingQuantity ?? doc.quantity) || 1),
+                hasExplicitCost,
+                explicitCost: hasExplicitCost ? Math.round(explicitCost) : 0
+            });
+        }
+
+        if (itemEntries.length === 0) {
+            return res.status(400).send({
+                success: false,
+                message: 'No valid return items provided'
+            });
+        }
+
+        // Resolve target supplier
+        const reqSupplierId = String(body.supplierId || '').trim();
+        let resolvedSupplierDoc = null;
+        if (reqSupplierId && ObjectId.isValid(reqSupplierId)) {
+            resolvedSupplierDoc = await supplierCollection.findOne({ _id: new ObjectId(reqSupplierId) });
+        }
+
+        const fallbackDoc = itemEntries[0].doc;
+        const finalSupplierId = resolvedSupplierDoc
+            ? resolvedSupplierDoc._id
+            : (fallbackDoc.supplierId && ObjectId.isValid(fallbackDoc.supplierId)
+                ? new ObjectId(fallbackDoc.supplierId)
+                : null);
+        const finalSupplierIdStr = finalSupplierId
+            ? finalSupplierId.toString()
+            : (reqSupplierId || fallbackDoc.supplierIdStr || '');
+        const finalSupplierName = (
+            resolvedSupplierDoc?.name ||
+            String(body.supplierName || '').trim() ||
+            fallbackDoc.supplierName ||
+            'Default Supplier'
+        ).trim();
+
+        // Compute per-item sending cost
+        const anyExplicit = itemEntries.some((e) => e.hasExplicitCost);
+        const rawTotalCost = Number(body.totalSendingCost);
+        const parsedTotalCost = Number.isFinite(rawTotalCost) && rawTotalCost > 0
+            ? Math.round(rawTotalCost)
+            : 0;
+
+        let perItemCosts = [];
+        if (anyExplicit) {
+            perItemCosts = itemEntries.map((e) => Math.max(0, Math.round(e.explicitCost || 0)));
+        } else if (parsedTotalCost > 0) {
+            let remPool = parsedTotalCost;
+            let remUnits = itemEntries.reduce((s, e) => s + e.qty, 0);
+            perItemCosts = itemEntries.map((e) => {
+                if (remPool <= 0 || remUnits <= 0) return 0;
+                const share = e.qty >= remUnits
+                    ? remPool
+                    : Math.round((remPool * e.qty) / remUnits);
+                remPool = Math.max(0, remPool - share);
+                remUnits = Math.max(0, remUnits - e.qty);
+                return share;
+            });
+        } else {
+            perItemCosts = itemEntries.map(() => 0);
+        }
+
+        const totalAllocatedSendingCost = perItemCosts.reduce((s, c) => s + c, 0);
+        const now = new Date();
+        const sentAt = resolveDhakaBusinessDate(body.sentDate, now);
+        const sentDateStr = formatDhakaDateStr(sentAt);
+        const cleanNote = String(body.note || '').trim().slice(0, 500);
+        const dispatchNo = generateDispatchNo();
+
+        const updatedReturns = [];
+        const saleUpdatesBySaleId = new Map();
+
+        for (let i = 0; i < itemEntries.length; i++) {
+            const { doc } = itemEntries[i];
+            const itemSendingCost = perItemCosts[i] || 0;
+            const supplierDispatch = {
+                dispatchNo,
+                sentAt,
+                sentDateStr,
+                sendingCost: itemSendingCost,
+                batchTotalSendingCost: totalAllocatedSendingCost,
+                batchItemsCount: itemEntries.length,
+                note: cleanNote,
+                supplierId: finalSupplierIdStr,
+                supplierName: finalSupplierName
+            };
+
+            const updRes = await returnCollection.findOneAndUpdate(
+                { _id: doc._id, status: 'pending_supplier_return' },
+                {
+                    $set: {
+                        status: 'sent_to_supplier',
+                        supplierId: finalSupplierId,
+                        supplierIdStr: finalSupplierIdStr,
+                        supplierName: finalSupplierName,
+                        sendingCost: itemSendingCost,
+                        remainingSendingCost: itemSendingCost,
+                        supplierDispatch,
+                        updatedAt: now
+                    }
+                },
+                { returnDocument: 'after' }
+            );
+
+            const updatedDoc = updRes && (updRes._id ? updRes : updRes.value);
+            if (!updatedDoc) {
+                return res.status(409).send({
+                    success: false,
+                    message: `Return ${doc.returnNo} changed concurrently. Please refresh and try again.`
+                });
+            }
+            updatedReturns.push(updatedDoc);
+
+            if (doc.saleId && ObjectId.isValid(doc.saleId)) {
+                const sKey = doc.saleId.toString();
+                if (!saleUpdatesBySaleId.has(sKey)) saleUpdatesBySaleId.set(sKey, []);
+                saleUpdatesBySaleId.get(sKey).push({
+                    returnNo: doc.returnNo,
+                    sendingCost: itemSendingCost,
+                    supplierDispatch
+                });
+            }
+        }
+
+        // Sync linked sales' return entries
+        for (const [sKey, updates] of saleUpdatesBySaleId.entries()) {
+            const sale = await salesCollection.findOne({ _id: new ObjectId(sKey) });
+            if (!sale) continue;
+            const updateMap = new Map(updates.map((u) => [u.returnNo, u]));
+            const nextSaleReturns = (Array.isArray(sale.returns) ? sale.returns : []).map((sr) => {
+                const hit = updateMap.get(sr.returnNo || sr.returnId);
+                if (!hit) return sr;
+                return {
+                    ...sr,
+                    status: 'sent_to_supplier',
+                    supplierId: finalSupplierIdStr,
+                    supplierName: finalSupplierName,
+                    sendingCost: hit.sendingCost,
+                    supplierDispatch: hit.supplierDispatch
+                };
+            });
+            await salesCollection.updateOne(
+                { _id: sale._id },
+                { $set: { returns: nextSaleReturns, updatedAt: now } }
+            );
+        }
+
+        res.send({
+            success: true,
+            message:
+                updatedReturns.length === 1
+                    ? `Sent ${updatedReturns[0].returnNo} to ${finalSupplierName} (${dispatchNo})`
+                    : `Sent ${updatedReturns.length} items to ${finalSupplierName} (${dispatchNo})`,
+            dispatchNo,
+            totalSendingCost: totalAllocatedSendingCost,
+            returnRecords: updatedReturns
+        });
+    } catch (err) {
+        console.error('Error dispatching return(s) to supplier:', err);
+        res.status(500).send({
+            success: false,
+            message: err.message || 'Failed to send item(s) to supplier'
+        });
+    }
+};
+
+/**
+ * GET /returns/pending-by-product?productId=...&supplierId=...&status=sent_to_supplier
+ * Used by New Purchase page (Step 3) to show strictly `sent_to_supplier` items ready to take back.
  */
 const getPendingReturnsByProduct = async (req, res) => {
-    const { returnCollection, productCollection } = getCollections();
+    const { returnCollection, productCollection, supplierCollection } = getCollections();
 
     try {
         const productId = String(req.query.productId || '').trim();
         const supplierId = String(req.query.supplierId || '').trim();
+        const requestedStatus = String(req.query.status || 'sent_to_supplier').trim();
 
         if (!productId) {
             return res.status(400).send({ success: false, message: 'productId is required' });
         }
 
+        const statusFilter = requestedStatus === 'all_active'
+            ? { status: { $in: ['pending_supplier_return', 'sent_to_supplier'] } }
+            : { status: requestedStatus };
+
         const andConds = [
-            { status: 'pending_supplier_return' },
+            statusFilter,
             {
                 $or: [
                     { productIdStr: productId },
@@ -1425,18 +1711,23 @@ const getPendingReturnsByProduct = async (req, res) => {
         ];
 
         if (supplierId && supplierId !== 'all') {
-            andConds.push({
-                $or: [
-                    { supplierIdStr: supplierId },
-                    ...(ObjectId.isValid(supplierId) ? [{ supplierId: new ObjectId(supplierId) }] : [])
-                ]
-            });
+            const supOr = [{ supplierIdStr: supplierId }];
+            if (ObjectId.isValid(supplierId)) {
+                const supObjId = new ObjectId(supplierId);
+                supOr.push({ supplierId: supObjId });
+                const supDoc = await supplierCollection.findOne({ _id: supObjId }, { projection: { name: 1 } });
+                if (supDoc?.name && String(supDoc.name).trim()) {
+                    const escaped = String(supDoc.name).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                    supOr.push({ supplierName: new RegExp(`^${escaped}$`, 'i') });
+                }
+            }
+            andConds.push({ $or: supOr });
         }
 
         const [records, product] = await Promise.all([
             returnCollection
                 .find({ $and: andConds })
-                .sort({ createdAt: -1 })
+                .sort({ 'supplierDispatch.sentAt': 1, createdAt: 1 })
                 .toArray(),
             ObjectId.isValid(productId)
                 ? productCollection.findOne({ _id: new ObjectId(productId) }, { projection: { variants: 1, productType: 1 } })
@@ -1465,17 +1756,25 @@ const getPendingReturnsByProduct = async (req, res) => {
                 barcode: matchedVar?.barcode || rec.barcode || '',
                 retailPrice: Number(matchedVar?.retailPrice) || 0,
                 mrp: Number(matchedVar?.mrp) || 0,
-                prevPurchasePrice: Number(rec.unitPurchasePrice || rec.unitCostPrice) || 0,
+                prevPurchasePrice: 0,
+                totalPrevPaidCost: 0,
+                totalSendingCost: 0,
                 pendingQty: 0,
                 pendingImeis: [],
                 records: []
             };
 
             const pQty = Math.max(1, Number(rec.pendingQuantity ?? rec.quantity) || 1);
+            const uPrice = Number(rec.unitPurchasePrice || rec.unitCostPrice) || 0;
+            const remSend = Math.round(Math.max(0, Number(rec.remainingSendingCost ?? rec.sendingCost) || 0));
+
             existing.pendingQty += pQty;
-            if (!existing.prevPurchasePrice && (rec.unitPurchasePrice || rec.unitCostPrice)) {
-                existing.prevPurchasePrice = Number(rec.unitPurchasePrice || rec.unitCostPrice) || 0;
-            }
+            existing.totalPrevPaidCost = round2(existing.totalPrevPaidCost + uPrice * pQty);
+            existing.prevPurchasePrice = existing.pendingQty > 0
+                ? round2(existing.totalPrevPaidCost / existing.pendingQty)
+                : uPrice;
+            existing.totalSendingCost += remSend;
+
             if (Array.isArray(rec.pendingImeis) && rec.pendingImeis.length > 0) {
                 existing.pendingImeis.push(...rec.pendingImeis);
             } else if (Array.isArray(rec.imeis) && rec.imeis.length > 0) {
@@ -1485,9 +1784,16 @@ const getPendingReturnsByProduct = async (req, res) => {
             variantMap.set(comboKey, existing);
         }
 
+        const totalSendingCost = records.reduce(
+            (s, r) => s + Math.round(Math.max(0, Number(r.remainingSendingCost ?? r.sendingCost) || 0)),
+            0
+        );
+
         res.send({
             success: true,
+            status: requestedStatus,
             totalPendingUnits: records.reduce((s, r) => s + Math.max(1, Number(r.pendingQuantity ?? r.quantity) || 1), 0),
+            totalSendingCost,
             variants: Array.from(variantMap.values()),
             records
         });
@@ -1499,7 +1805,7 @@ const getPendingReturnsByProduct = async (req, res) => {
 
 /**
  * POST /returns/:id/supplier-settle
- * Settles a `pending_supplier_return` record with the supplier:
+ * Settles a `sent_to_supplier` (or legacy `pending_supplier_return`) record with the supplier:
  * - resolutionType: 'replace' | 'refund' | 'refused'
  */
 const settleSupplierReturn = async (req, res) => {
@@ -1525,14 +1831,14 @@ const settleSupplierReturn = async (req, res) => {
             return res.status(404).send({ success: false, message: 'Return record not found' });
         }
 
-        if (returnDoc.status !== 'pending_supplier_return') {
+        if (returnDoc.status !== 'sent_to_supplier' && returnDoc.status !== 'pending_supplier_return') {
             return res.status(400).send({
                 success: false,
                 message: `This return (${returnDoc.returnNo}) is already "${returnDoc.status}" and cannot be settled again`
             });
         }
 
-        const resolutionType = String(req.body?.resolutionType || 'replace').trim().toLowerCase();
+        const resolutionType = String(req.body?.resolutionType || 'refund').trim().toLowerCase();
         if (!['replace', 'refund', 'refused'].includes(resolutionType)) {
             return res.status(400).send({
                 success: false,
@@ -1541,6 +1847,9 @@ const settleSupplierReturn = async (req, res) => {
         }
 
         const pendingQty = Math.max(1, Number(returnDoc.pendingQuantity ?? returnDoc.quantity) || 1);
+        const remSendingCost = Math.round(
+            Math.max(0, Number(returnDoc.remainingSendingCost ?? returnDoc.sendingCost) || 0)
+        );
         const reason = String(req.body?.reason || '').trim() ||
             (resolutionType === 'replace'
                 ? 'Replaced by supplier'
@@ -1636,20 +1945,62 @@ const settleSupplierReturn = async (req, res) => {
                 }
             }
 
-            product.variants[vIdx] = restockVariantInventory(
-                product.variants[vIdx],
-                {
-                    baseCostPrice: returnDoc.unitPurchasePrice || returnDoc.unitCostPrice,
-                    unitCostPrice: returnDoc.unitCostPrice || returnDoc.unitPurchasePrice,
-                    supplierId: returnDoc.supplierId,
-                    supplierName: returnDoc.supplierName || 'Supplier Replacement'
-                },
-                pendingQty,
-                normalizedNewImeis,
-                returnDoc.returnNo,
-                returnDoc.purchaseInvoiceNo || 'SUP-REPLACE',
-                now
-            );
+            if (remSendingCost > 0) {
+                // Create a dedicated replacement batch so remSendingCost attaches strictly to this product's replacement unit(s)
+                const variant = product.variants[vIdx];
+                const existingBatches = Array.isArray(variant.batches) ? [...variant.batches] : [];
+                const unitBase = Math.round(
+                    Math.max(0, Number(returnDoc.unitPurchasePrice || returnDoc.unitCostPrice) || 0)
+                );
+                existingBatches.push({
+                    batchId: new ObjectId().toString(),
+                    invoiceNo: `${returnDoc.returnNo} (${returnDoc.purchaseInvoiceNo || 'SUP-REPLACE'})`,
+                    supplierId: returnDoc.supplierId || null,
+                    supplierName: returnDoc.supplierName || 'Supplier Replacement',
+                    supplierType: 'supplier_replacement',
+                    purchasePrice: unitBase,
+                    receivedQuantity: pendingQty,
+                    remainingQuantity: pendingQty,
+                    allocatedExtraCost: remSendingCost,
+                    remainingExtraCost: remSendingCost,
+                    imeis: normalizedNewImeis,
+                    purchaseDate: now.toISOString(),
+                    createdAt: now
+                });
+
+                const existingImeis = Array.isArray(variant.imeis) ? [...variant.imeis] : [];
+                const seenSet = new Set(existingImeis.map(getImeiLowerKey).filter(Boolean));
+                for (const im of normalizedNewImeis) {
+                    const key = getImeiLowerKey(im);
+                    if (key && !seenSet.has(key)) {
+                        seenSet.add(key);
+                        existingImeis.push(im);
+                    }
+                }
+
+                product.variants[vIdx] = {
+                    ...variant,
+                    quantity: Math.max(0, (Number(variant.quantity) || 0) + pendingQty),
+                    batches: existingBatches,
+                    imeis: existingImeis,
+                    updatedAt: now
+                };
+            } else {
+                product.variants[vIdx] = restockVariantInventory(
+                    product.variants[vIdx],
+                    {
+                        baseCostPrice: returnDoc.unitPurchasePrice || returnDoc.unitCostPrice,
+                        unitCostPrice: returnDoc.unitCostPrice || returnDoc.unitPurchasePrice,
+                        supplierId: returnDoc.supplierId,
+                        supplierName: returnDoc.supplierName || 'Supplier Replacement'
+                    },
+                    pendingQty,
+                    normalizedNewImeis,
+                    returnDoc.returnNo,
+                    returnDoc.purchaseInvoiceNo || 'SUP-REPLACE',
+                    now
+                );
+            }
 
             const nextTotalStock = product.variants.reduce(
                 (sum, v) => sum + (Number(v.quantity) || 0),
@@ -1683,38 +2034,107 @@ const settleSupplierReturn = async (req, res) => {
             const reqMethod = String(req.body?.settlementMethod || 'Cash').trim();
             resolvedMethod = ALLOWED_SUPPLIER_METHODS.find((m) => m.toLowerCase() === reqMethod.toLowerCase()) || 'Cash';
 
-            // If linked purchase has unpaid due and method is Supplier Credit (or due exists), adjust purchase due safely
-            if (returnDoc.purchaseId && ObjectId.isValid(returnDoc.purchaseId)) {
-                const purchase = await purchaseCollection.findOne({ _id: new ObjectId(returnDoc.purchaseId) });
-                if (purchase) {
-                    const purDue = round2(Math.max(0, Number(purchase.dueAmount) || 0));
-                    if (purDue > 0 && resolvedMethod === 'Supplier Credit') {
-                        dueReduced = round2(Math.min(purDue, supplierRefundAmount));
-                        const nextPurDue = round2(Math.max(0, purDue - dueReduced));
-                        const purPaid = round2(Math.max(0, Number(purchase.paidAmount) || 0));
-                        const nextPurStatus = nextPurDue === 0 ? 'paid' : (purPaid > 0 ? 'partial' : 'due');
-                        await purchaseCollection.updateOne(
-                            { _id: purchase._id },
-                            {
-                                $set: {
-                                    dueAmount: nextPurDue,
-                                    paymentStatus: nextPurStatus,
-                                    updatedAt: now
+            if (resolvedMethod === 'Supplier Credit' && supplierRefundAmount > 0) {
+                let remainingCredit = supplierRefundAmount;
+                const touchedPurIds = new Set();
+
+                // First try the original linked purchase
+                if (returnDoc.purchaseId && ObjectId.isValid(returnDoc.purchaseId)) {
+                    const purchase = await purchaseCollection.findOne({ _id: new ObjectId(returnDoc.purchaseId) });
+                    if (purchase) {
+                        const purDue = round2(Math.max(0, Number(purchase.dueAmount) || 0));
+                        if (purDue > 0) {
+                            const applyAmt = round2(Math.min(purDue, remainingCredit));
+                            const nextPurDue = round2(Math.max(0, purDue - applyAmt));
+                            const purPaid = round2(Math.max(0, Number(purchase.paidAmount) || 0));
+                            const nextPurStatus = nextPurDue === 0 ? 'paid' : (purPaid > 0 ? 'partial' : 'due');
+                            await purchaseCollection.updateOne(
+                                { _id: purchase._id },
+                                {
+                                    $set: {
+                                        dueAmount: nextPurDue,
+                                        dueAdjusted: round2((Number(purchase.dueAdjusted) || 0) + applyAmt),
+                                        refundAmount: round2((Number(purchase.refundAmount) || 0) + applyAmt),
+                                        paymentStatus: nextPurStatus,
+                                        updatedAt: now
+                                    }
                                 }
-                            }
+                            );
+                            dueReduced = round2(dueReduced + applyAmt);
+                            remainingCredit = round2(Math.max(0, remainingCredit - applyAmt));
+                            touchedPurIds.add(purchase._id.toString());
+                        }
+                    }
+                }
+
+                // Allocate any remaining Supplier Credit FIFO across this supplier's other unpaid non-exchange purchases
+                if (remainingCredit > 0 && (returnDoc.supplierId || returnDoc.supplierName)) {
+                    const supOr = [];
+                    if (returnDoc.supplierId && ObjectId.isValid(returnDoc.supplierId)) {
+                        const sObj = new ObjectId(returnDoc.supplierId);
+                        supOr.push(
+                            { supplierId: sObj },
+                            { supplierId: sObj.toString() },
+                            { 'supplier.supplierId': sObj },
+                            { 'supplier.supplierId': sObj.toString() }
                         );
+                    }
+                    if (returnDoc.supplierName && String(returnDoc.supplierName).trim()) {
+                        const escaped = String(returnDoc.supplierName).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                        const rx = new RegExp(`^${escaped}$`, 'i');
+                        supOr.push({ supplierName: rx }, { supplier: rx }, { 'supplier.name': rx });
+                    }
+
+                    if (supOr.length > 0) {
+                        const unpaidPurchases = await purchaseCollection
+                            .find({
+                                $and: [
+                                    { $or: supOr },
+                                    { isExchange: { $ne: true } },
+                                    { purchaseType: { $ne: 'exchange' } },
+                                    { dueAmount: { $gt: 0 } }
+                                ]
+                            })
+                            .sort({ purchaseDate: 1, createdAt: 1, _id: 1 })
+                            .toArray();
+
+                        for (const pur of unpaidPurchases) {
+                            if (remainingCredit <= 0) break;
+                            if (touchedPurIds.has(pur._id.toString())) continue;
+                            const purDue = round2(Math.max(0, Number(pur.dueAmount) || 0));
+                            if (purDue <= 0) continue;
+                            const applyAmt = round2(Math.min(purDue, remainingCredit));
+                            const nextPurDue = round2(Math.max(0, purDue - applyAmt));
+                            const purPaid = round2(Math.max(0, Number(pur.paidAmount) || 0));
+                            const nextPurStatus = nextPurDue === 0 ? 'paid' : (purPaid > 0 ? 'partial' : 'due');
+                            await purchaseCollection.updateOne(
+                                { _id: pur._id },
+                                {
+                                    $set: {
+                                        dueAmount: nextPurDue,
+                                        dueAdjusted: round2((Number(pur.dueAdjusted) || 0) + applyAmt),
+                                        refundAmount: round2((Number(pur.refundAmount) || 0) + applyAmt),
+                                        paymentStatus: nextPurStatus,
+                                        updatedAt: now
+                                    }
+                                }
+                            );
+                            dueReduced = round2(dueReduced + applyAmt);
+                            remainingCredit = round2(Math.max(0, remainingCredit - applyAmt));
+                        }
                     }
                 }
             }
+
             cashReceived = round2(Math.max(0, supplierRefundAmount - dueReduced));
             newRecoveredAssetCost = Math.round(supplierRefundAmount);
-            resolutionProfitDelta = Math.round(supplierRefundAmount - expectedCost);
+            resolutionProfitDelta = Math.round(supplierRefundAmount - expectedCost - remSendingCost);
         } else if (resolutionType === 'refused') {
             // 3. Resolution: SUPPLIER REFUSED WARRANTY -> Convert to Damaged Loss!
             newStatus = 'damaged_loss';
             resolvedMethod = 'Refused (Loss)';
             newRecoveredAssetCost = 0;
-            resolutionProfitDelta = -expectedCost;
+            resolutionProfitDelta = Math.round(-expectedCost - remSendingCost);
         }
 
         const supplierResolution = {
@@ -1726,17 +2146,19 @@ const settleSupplierReturn = async (req, res) => {
             settlementMethod: resolvedMethod,
             dueReduced,
             cashReceived,
+            sendingCost: remSendingCost,
             replacementImeis: normalizedNewImeis
         };
 
         const updatedReturnRes = await returnCollection.findOneAndUpdate(
-            { _id: returnDoc._id, status: 'pending_supplier_return' },
+            { _id: returnDoc._id, status: returnDoc.status },
             {
                 $set: {
                     status: newStatus,
                     willReturnToSupplier: resolutionType !== 'refused',
                     pendingQuantity: 0,
                     pendingImeis: [],
+                    remainingSendingCost: 0,
                     recoveredAssetCost: newRecoveredAssetCost,
                     resolutionProfitDelta,
                     supplierResolution,
@@ -2120,8 +2542,10 @@ module.exports = {
     processSaleReturn,
     getReturns,
     getPendingReturnsByProduct,
+    sendToSupplier,
     settleSupplierReturn,
     deleteReturn,
     computeSaleFinancialsAfterReturns,
-    resolveOriginBatchAndCost
+    resolveOriginBatchAndCost,
+    formatDhakaDateStr
 };

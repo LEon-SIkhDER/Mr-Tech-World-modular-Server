@@ -629,7 +629,7 @@ const getOverview = async (req, res) => {
                                     pendingSupplierUnits: {
                                         $sum: {
                                             $cond: [
-                                                { $eq: ['$status', 'pending_supplier_return'] },
+                                                { $in: ['$status', ['pending_supplier_return', 'sent_to_supplier']] },
                                                 { $ifNull: ['$pendingQuantity', '$quantity'] },
                                                 0
                                             ]

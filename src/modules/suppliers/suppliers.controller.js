@@ -220,7 +220,7 @@ const getSuppliers = async (req, res) => {
                     pipeline: [
                         {
                             $match: {
-                                status: "pending_supplier_return",
+                                status: { $in: ["pending_supplier_return", "sent_to_supplier"] },
                                 $expr: {
                                     $or: [
                                         { $eq: ["$supplierIdStr", "$$supIdStr"] },
@@ -239,6 +239,24 @@ const getSuppliers = async (req, res) => {
                         {
                             $group: {
                                 _id: null,
+                                pendingInShopUnits: {
+                                    $sum: {
+                                        $cond: [
+                                            { $eq: ["$status", "pending_supplier_return"] },
+                                            { $ifNull: ["$pendingQuantity", "$quantity"] },
+                                            0
+                                        ]
+                                    }
+                                },
+                                sentToSupplierUnits: {
+                                    $sum: {
+                                        $cond: [
+                                            { $eq: ["$status", "sent_to_supplier"] },
+                                            { $ifNull: ["$pendingQuantity", "$quantity"] },
+                                            0
+                                        ]
+                                    }
+                                },
                                 pendingReturnUnits: { $sum: { $ifNull: ["$pendingQuantity", "$quantity"] } },
                                 pendingReturnValue: {
                                     $sum: {
@@ -284,6 +302,8 @@ const getSuppliers = async (req, res) => {
                     totalStock: { $ifNull: ["$pStats.totalStock", 0] },
                     purchasesCount: { $ifNull: ["$purStats.purchasesCount", 0] },
                     totalDue: { $round: [{ $ifNull: ["$purStats.totalDue", 0] }, 2] },
+                    pendingInShopUnits: { $ifNull: ["$retStats.pendingInShopUnits", 0] },
+                    sentToSupplierUnits: { $ifNull: ["$retStats.sentToSupplierUnits", 0] },
                     pendingReturnUnits: { $ifNull: ["$retStats.pendingReturnUnits", 0] },
                     pendingReturnValue: { $ifNull: ["$retStats.pendingReturnValue", 0] }
                 }
@@ -558,15 +578,23 @@ const getSupplierDetails = async (req, res) => {
         const allProductsRaw = [...directProducts, ...extraProducts];
         const productThumbMap = new Map();
 
-        // Group pending & settled returns by productIdStr
+        // Group pending (in shop), sent (with supplier), and settled returns by productIdStr
         const pendingReturns = [];
+        const sentReturns = [];
         const returnHistory = [];
         const returnsByProd = new Map();
 
         for (const ret of supplierReturns) {
             const pKey = ret.productIdStr || (ret.productId ? ret.productId.toString() : "");
             if (!returnsByProd.has(pKey)) {
-                returnsByProd.set(pKey, { pendingQty: 0, damagedLossQty: 0, settledQty: 0, pendingRecords: [] });
+                returnsByProd.set(pKey, {
+                    pendingQty: 0,
+                    sentQty: 0,
+                    damagedLossQty: 0,
+                    settledQty: 0,
+                    pendingRecords: [],
+                    sentRecords: []
+                });
             }
             const bucket = returnsByProd.get(pKey);
             const pQty = Math.max(1, Number(ret.pendingQuantity ?? ret.quantity) || 1);
@@ -574,6 +602,10 @@ const getSupplierDetails = async (req, res) => {
                 bucket.pendingQty += pQty;
                 bucket.pendingRecords.push(ret);
                 pendingReturns.push(ret);
+            } else if (ret.status === "sent_to_supplier") {
+                bucket.sentQty += pQty;
+                bucket.sentRecords.push(ret);
+                sentReturns.push(ret);
             } else {
                 if (ret.status === "damaged_loss") {
                     bucket.damagedLossQty += Math.max(1, Number(ret.quantity) || 1);
@@ -644,9 +676,11 @@ const getSupplierDetails = async (req, res) => {
             liveStockFromSupplier += supplierStock;
             const retInfo = returnsByProd.get(prod._id.toString()) || {
                 pendingQty: 0,
+                sentQty: 0,
                 damagedLossQty: 0,
                 settledQty: 0,
-                pendingRecords: []
+                pendingRecords: [],
+                sentRecords: []
             };
 
             return {
@@ -666,9 +700,11 @@ const getSupplierDetails = async (req, res) => {
                 minMrp: mrps.length > 0 ? Math.min(...mrps) : 0,
                 maxMrp: mrps.length > 0 ? Math.max(...mrps) : 0,
                 pendingSupplierReturnQty: retInfo.pendingQty,
+                sentToSupplierQty: retInfo.sentQty,
                 damagedLossQty: retInfo.damagedLossQty,
                 settledSupplierQty: retInfo.settledQty,
                 pendingSupplierReturns: retInfo.pendingRecords,
+                sentSupplierReturns: retInfo.sentRecords,
                 variants: cleanVariants
             };
         });
@@ -763,17 +799,27 @@ const getSupplierDetails = async (req, res) => {
             (a, b) => new Date(b.paymentDate || b.createdAt || 0) - new Date(a.paymentDate || a.createdAt || 0)
         );
 
-        const pendingReturnUnits = pendingReturns.reduce(
+        const activeSupplierReturns = [...pendingReturns, ...sentReturns];
+        const pendingInShopUnits = pendingReturns.reduce(
             (sum, r) => sum + Math.max(1, Number(r.pendingQuantity ?? r.quantity) || 1),
             0
         );
-        const pendingReturnValue = pendingReturns.reduce(
+        const sentToSupplierUnits = sentReturns.reduce(
+            (sum, r) => sum + Math.max(1, Number(r.pendingQuantity ?? r.quantity) || 1),
+            0
+        );
+        const pendingReturnUnits = pendingInShopUnits + sentToSupplierUnits;
+        const pendingReturnValue = activeSupplierReturns.reduce(
             (sum, r) =>
                 sum +
                 Math.round(
                     (Number(r.unitPurchasePrice || r.unitCostPrice) || 0) *
                         Math.max(1, Number(r.pendingQuantity ?? r.quantity) || 1)
                 ),
+            0
+        );
+        const totalSendingCost = sentReturns.reduce(
+            (sum, r) => sum + Math.round(Math.max(0, Number(r.remainingSendingCost ?? r.sendingCost) || 0)),
             0
         );
         const settledReturnUnits = returnHistory
@@ -791,11 +837,16 @@ const getSupplierDetails = async (req, res) => {
                 totalInvestment: Math.round(totalInvestment * 100) / 100,
                 totalPaid: Math.round(totalPaid * 100) / 100,
                 totalDue: Math.round(totalDue * 100) / 100,
+                pendingInShopUnits,
+                sentToSupplierUnits,
                 pendingReturnUnits,
                 pendingReturnValue,
+                totalSendingCost,
                 settledReturnUnits
             },
             pendingReturns,
+            sentReturns,
+            activeSupplierReturns,
             returnHistory,
             paymentHistory,
             products: enrichedProducts,

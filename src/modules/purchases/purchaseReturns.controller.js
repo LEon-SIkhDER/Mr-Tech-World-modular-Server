@@ -1,12 +1,61 @@
 const { ObjectId } = require('mongodb');
+const crypto = require('crypto');
 const { getCollections } = require('../../config/db');
 const { generateReturnNo } = require('../../utils/idGenerators');
+const { deductBatchCost } = require('../../utils/batchCost');
 const {
     resolveDhakaBusinessDate,
     buildDhakaDateRange
 } = require('../../utils/dateRange');
 
 const roundMoney = (val) => Math.round((Number(val) || 0) * 100) / 100;
+
+function formatDhakaDateStr(dateObj, timeZone = 'Asia/Dhaka') {
+    try {
+        return new Date(dateObj).toLocaleDateString('en-CA', { timeZone });
+    } catch {
+        return new Date().toISOString().slice(0, 10);
+    }
+}
+
+async function generateUniquePurchaseWarrantyNo(returnCollection, localSet = new Set()) {
+    const chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    while (true) {
+        let code = '';
+        for (let i = 0; i < 5; i++) {
+            code += chars[crypto.randomInt(0, chars.length)];
+        }
+        const candidate = `PRET-${code}`;
+        if (localSet.has(candidate)) continue;
+        const exists = await returnCollection.findOne(
+            { returnNo: candidate },
+            { projection: { _id: 1 } }
+        );
+        if (!exists) {
+            localSet.add(candidate);
+            return candidate;
+        }
+    }
+}
+
+function generateWarrantyDispatchNo() {
+    const chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    let code = '';
+    for (let i = 0; i < 5; i++) {
+        code += chars[crypto.randomInt(0, chars.length)];
+    }
+    return `SDISP-${code}`;
+}
+
+function resolveProductThumb(product) {
+    if (!product) return '';
+    if (typeof product.image === 'string' && product.image) return product.image;
+    if (Array.isArray(product.images) && product.images.length > 0) {
+        const first = product.images[0];
+        return typeof first === 'object' && first !== null ? (first.url || '') : String(first || '');
+    }
+    return '';
+}
 
 const normalizeImeis = (list) =>
     (Array.isArray(list) ? list : [])
@@ -526,11 +575,16 @@ const createPurchaseReturn = async (req, res) => {
         purchaseCollection,
         productCollection,
         purchaseReturnCollection,
+        returnCollection,
         supplierCollection
     } = getCollections();
 
     try {
         const body = req.body || {};
+        const returnMode = String(body.returnMode || 'immediate').trim().toLowerCase() === 'warranty_claim'
+            ? 'warranty_claim'
+            : 'immediate';
+        const dispatchNow = returnMode === 'warranty_claim' && body.dispatchNow === true;
         const submittedItems = Array.isArray(body.items) ? body.items : [];
 
         if (submittedItems.length === 0) {
@@ -750,10 +804,11 @@ const createPurchaseReturn = async (req, res) => {
                 canonicalImeis.map((im) => im.imei1.toLowerCase())
             );
 
-            prodBatch.remainingQuantity = Math.max(
-                0,
-                (Number(prodBatch.remainingQuantity) || 0) - returnQty
-            );
+            const batchDeduct = deductBatchCost(prodBatch, returnQty);
+            prodBatch.remainingQuantity = batchDeduct.nextRemainingQuantity;
+            if (prodBatch.remainingExtraCost !== undefined || prodBatch.allocatedExtraCost !== undefined) {
+                prodBatch.remainingExtraCost = batchDeduct.nextRemainingExtraCost;
+            }
             if (prodBatch.remainingQuantity === 0 && (Number(prodBatch.remainingExtraCost) || 0) > 0) {
                 prodBatch.remainingExtraCost = 0;
             }
@@ -798,12 +853,19 @@ const createPurchaseReturn = async (req, res) => {
             mutatedPurchaseIds.add(purchaseIdStr);
             mutatedProductIds.add(productIdStr);
 
+            const effectiveUnitCost = returnQty > 0 && batchDeduct.totalCost > 0
+                ? Math.round(batchDeduct.totalCost / returnQty)
+                : Math.round(unitCost);
+
             validatedItems.push({
                 purchaseId: purchase._id,
                 purchaseIdStr,
                 invoiceNo: purchase.invoiceNo || '',
                 productId: product._id,
                 productName: purchase.productName || product.name || 'Unnamed Product',
+                brand: product.brand || '',
+                model: product.model || '',
+                image: resolveProductThumb(product),
                 variantId: pVar.variantId || prodVariant.variantId || '',
                 variantTitle:
                     pVar.title ||
@@ -816,23 +878,19 @@ const createPurchaseReturn = async (req, res) => {
                 quantity: returnQty,
                 imeis: canonicalImeis,
                 unitCost,
+                effectiveUnitCost,
+                deductedExtraCost: batchDeduct.extraCost,
                 returnAmount
             });
         }
 
         // All validation passed — compute return slip & per-purchase financial adjustments
         const now = new Date();
-        const returnId = new ObjectId();
-        const returnNo = await generateReturnNo();
         const safeReturnDateObj = resolveDhakaBusinessDate(body.returnDate, now);
         const returnDate = safeReturnDateObj;
 
         const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
         const notes = typeof body.notes === 'string' ? body.notes.trim() : '';
-        const settlementMethod =
-            typeof body.settlementMethod === 'string' && body.settlementMethod.trim()
-                ? body.settlementMethod.trim()
-                : 'Cash';
 
         let supplierProfile = null;
         if (primarySupplierMeta.supplierIdObj) {
@@ -840,6 +898,201 @@ const createPurchaseReturn = async (req, res) => {
                 _id: primarySupplierMeta.supplierIdObj
             });
         }
+
+        const resolvedSupplierId = primarySupplierMeta.supplierIdObj || null;
+        const resolvedSupplierIdStr = resolvedSupplierId
+            ? resolvedSupplierId.toString()
+            : primarySupplierMeta.supplierIdStr || '';
+        const resolvedSupplierName =
+            supplierProfile?.name || primarySupplierMeta.supplierName || 'Wholesale Vendor';
+
+        // Warranty Claim mode: store in unified `returns` collection (`pending_supplier_return` or `sent_to_supplier`)
+        if (returnMode === 'warranty_claim') {
+            const returnDateStr = formatDhakaDateStr(safeReturnDateObj);
+            const localReturnNos = new Set();
+            const groupReturnNo = await generateUniquePurchaseWarrantyNo(returnCollection, localReturnNos);
+            const claimReason = reason || 'Pre-sale defective / warranty claim';
+
+            const rawTotalSendCost = Number(body.totalSendingCost ?? body.sendingCost);
+            const totalSendingCost = dispatchNow && Number.isFinite(rawTotalSendCost) && rawTotalSendCost > 0
+                ? Math.round(rawTotalSendCost)
+                : 0;
+            const sentAt = dispatchNow ? resolveDhakaBusinessDate(body.sentDate || body.returnDate, now) : null;
+            const sentDateStr = sentAt ? formatDhakaDateStr(sentAt) : '';
+            const dispatchNo = dispatchNow ? generateWarrantyDispatchNo() : '';
+            const cleanDispatchNote = String(body.dispatchNote || body.note || '').trim().slice(0, 500);
+
+            let remSendPool = totalSendingCost;
+            let remSendUnits = validatedItems.reduce((s, it) => s + it.quantity, 0);
+            const claimDocsToInsert = [];
+
+            for (let i = 0; i < validatedItems.length; i++) {
+                const line = validatedItems[i];
+                const retNo = i === 0
+                    ? groupReturnNo
+                    : await generateUniquePurchaseWarrantyNo(returnCollection, localReturnNos);
+
+                let lineSendCost = 0;
+                if (dispatchNow && remSendPool > 0 && remSendUnits > 0) {
+                    lineSendCost = line.quantity >= remSendUnits
+                        ? remSendPool
+                        : Math.round((remSendPool * line.quantity) / remSendUnits);
+                    remSendPool = Math.max(0, remSendPool - lineSendCost);
+                    remSendUnits = Math.max(0, remSendUnits - line.quantity);
+                }
+
+                const unitPurchasePrice = Math.round(line.unitCost);
+                const unitCostPrice = Math.round(line.effectiveUnitCost || line.unitCost);
+                const returnedItemCost = Math.round(unitCostPrice * line.quantity);
+                const status = dispatchNow ? 'sent_to_supplier' : 'pending_supplier_return';
+
+                claimDocsToInsert.push({
+                    returnNo: retNo,
+                    groupReturnNo,
+                    newReturnEngine: true,
+                    sourceType: 'purchase_warranty',
+                    saleId: null,
+                    saleIdStr: '',
+                    invoiceNo: line.invoiceNo || '',
+                    purchaseId: line.purchaseId,
+                    purchaseIdStr: line.purchaseIdStr,
+                    purchaseInvoiceNo: line.invoiceNo || '',
+                    batchId: line.batchId || '',
+                    deductedExtraCost: Number(line.deductedExtraCost) || 0,
+                    customer: null,
+                    productId: line.productId,
+                    productIdStr: line.productId.toString(),
+                    productName: line.productName,
+                    brand: line.brand,
+                    model: line.model,
+                    image: line.image,
+                    variantId: line.variantId,
+                    variantTitle: line.variantTitle,
+                    barcode: line.barcode,
+                    hasImei: line.hasImei,
+                    quantity: line.quantity,
+                    imeis: line.imeis,
+
+                    customerAction: 'purchase_claim',
+                    unitSoldPrice: 0,
+                    soldSubtotal: 0,
+                    refundAmount: 0,
+                    refundCreditAmount: 0,
+                    cashRefunded: 0,
+                    dueAdjusted: 0,
+                    refundMethod: 'Pending Supplier Settlement',
+                    replacementImeis: [],
+                    replacementCost: 0,
+
+                    unitPurchasePrice,
+                    unitCostPrice,
+                    returnedItemCost,
+                    initialRecoveredCost: returnedItemCost,
+                    recoveredAssetCost: returnedItemCost,
+                    returnProfitDelta: 0,
+                    resolutionProfitDelta: 0,
+
+                    supplierId: resolvedSupplierId,
+                    supplierIdStr: resolvedSupplierIdStr,
+                    supplierName: resolvedSupplierName,
+
+                    isDamaged: true,
+                    willReturnToSupplier: true,
+                    disposition: 'pending_supplier_return',
+                    status,
+                    pendingQuantity: line.quantity,
+                    pendingImeis: line.imeis,
+                    sendingCost: lineSendCost,
+                    remainingSendingCost: lineSendCost,
+                    supplierDispatch: dispatchNow
+                        ? {
+                              dispatchNo,
+                              sentAt,
+                              sentDateStr,
+                              sendingCost: lineSendCost,
+                              batchTotalSendingCost: totalSendingCost,
+                              batchItemsCount: validatedItems.length,
+                              note: cleanDispatchNote,
+                              supplierId: resolvedSupplierIdStr,
+                              supplierName: resolvedSupplierName
+                          }
+                        : null,
+                    supplierResolution: null,
+
+                    reason: claimReason,
+                    returnDate: safeReturnDateObj,
+                    returnDateStr,
+                    createdAt: now,
+                    updatedAt: now
+                });
+            }
+
+            // Update purchase variants' returned tracking & returnStatus (leave financials untouched until settled)
+            for (const pIdStr of mutatedPurchaseIds) {
+                const purchase = purchaseMap.get(pIdStr);
+                const totalReturnedQty = purchase.variants.reduce(
+                    (sum, v) => sum + (Number(v.returnedQuantity) || 0),
+                    0
+                );
+                const totalOrderedQty =
+                    Number(purchase.totalQuantity) ||
+                    purchase.variants.reduce((sum, v) => sum + (Number(v.quantity) || 0), 0);
+
+                purchase.returnStatus =
+                    totalOrderedQty > 0 && totalReturnedQty >= totalOrderedQty
+                        ? 'full'
+                        : 'partial';
+                purchase.updatedAt = now;
+            }
+
+            await Promise.all([
+                ...Array.from(mutatedProductIds).map((prodIdStr) => {
+                    const prod = productMap.get(prodIdStr);
+                    return productCollection.updateOne(
+                        { _id: new ObjectId(prodIdStr) },
+                        {
+                            $set: {
+                                variants: prod.variants,
+                                quantity: prod.quantity,
+                                updatedAt: now
+                            }
+                        }
+                    );
+                }),
+                ...Array.from(mutatedPurchaseIds).map((pIdStr) => {
+                    const p = purchaseMap.get(pIdStr);
+                    return purchaseCollection.updateOne(
+                        { _id: new ObjectId(pIdStr) },
+                        {
+                            $set: {
+                                variants: p.variants,
+                                returnStatus: p.returnStatus,
+                                updatedAt: now
+                            }
+                        }
+                    );
+                }),
+                returnCollection.insertMany(claimDocsToInsert)
+            ]);
+
+            return res.status(201).send({
+                success: true,
+                returnMode: 'warranty_claim',
+                message: dispatchNow
+                    ? `Marked & sent to ${resolvedSupplierName} (${groupReturnNo} • ${dispatchNo})`
+                    : `Moved to Pending Supplier Return (${groupReturnNo})`,
+                returnRecords: claimDocsToInsert,
+                updatedPurchaseIds: Array.from(mutatedPurchaseIds),
+                updatedProductIds: Array.from(mutatedProductIds)
+            });
+        }
+
+        const returnId = new ObjectId();
+        const returnNo = await generateReturnNo();
+        const settlementMethod =
+            typeof body.settlementMethod === 'string' && body.settlementMethod.trim()
+                ? body.settlementMethod.trim()
+                : 'Cash';
 
         let totalDueAdjusted = 0;
         let totalCashRefunded = 0;

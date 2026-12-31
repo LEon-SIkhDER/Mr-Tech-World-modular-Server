@@ -570,7 +570,7 @@ const getOverview = async (req, res) => {
                 {
                     $facet: {
                         today: [
-                            { $match: { returnDateStr: todayStr } },
+                            { $match: { returnDateStr: todayStr, sourceType: { $ne: 'purchase_warranty' } } },
                             {
                                 $group: {
                                     _id: null,
@@ -582,7 +582,7 @@ const getOverview = async (req, res) => {
                             }
                         ],
                         yesterday: [
-                            { $match: { returnDateStr: yesterdayStr } },
+                            { $match: { returnDateStr: yesterdayStr, sourceType: { $ne: 'purchase_warranty' } } },
                             {
                                 $group: {
                                     _id: null,
@@ -594,7 +594,7 @@ const getOverview = async (req, res) => {
                             }
                         ],
                         windowReturns: [
-                            { $match: { returnDateStr: { $gte: profitWindowStart, $lte: todayStr } } },
+                            { $match: { returnDateStr: { $gte: profitWindowStart, $lte: todayStr }, sourceType: { $ne: 'purchase_warranty' } } },
                             {
                                 $group: {
                                     _id: '$returnDateStr',
@@ -639,7 +639,7 @@ const getOverview = async (req, res) => {
                             }
                         ],
                         byProduct: [
-                            { $match: { customerAction: { $ne: 'replace' } } },
+                            { $match: { customerAction: { $ne: 'replace' }, sourceType: { $ne: 'purchase_warranty' } } },
                             {
                                 $group: {
                                     _id: '$productIdStr',

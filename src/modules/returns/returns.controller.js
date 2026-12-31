@@ -1618,6 +1618,7 @@ const getReturns = async (req, res) => {
                 $or: [
                     { returnNo: regex },
                     { invoiceNo: regex },
+                    { purchaseInvoiceNo: regex },
                     { productName: regex },
                     { variantTitle: regex },
                     { barcode: regex },
@@ -2505,6 +2506,34 @@ const settleSupplierReturn = async (req, res) => {
             });
         }
 
+        // Sync linked purchase financials when a pre-sale purchase_warranty claim is refunded via Cash/Bank/bKash
+        if (
+            returnDoc.sourceType === 'purchase_warranty' &&
+            resolutionType === 'refund' &&
+            cashReceived > 0 &&
+            returnDoc.purchaseId &&
+            ObjectId.isValid(returnDoc.purchaseId)
+        ) {
+            const linkedPur = await purchaseCollection.findOne({ _id: new ObjectId(returnDoc.purchaseId) });
+            if (linkedPur) {
+                const purPaid = round2(Math.max(0, Number(linkedPur.paidAmount) || 0));
+                const purExistingCashRef = round2(Math.max(0, Number(linkedPur.cashRefunded) || 0));
+                const syncCash = round2(Math.min(Math.max(0, purPaid - purExistingCashRef), cashReceived));
+                if (syncCash > 0) {
+                    await purchaseCollection.updateOne(
+                        { _id: linkedPur._id },
+                        {
+                            $set: {
+                                cashRefunded: round2(purExistingCashRef + syncCash),
+                                refundAmount: round2((Number(linkedPur.refundAmount) || 0) + syncCash),
+                                updatedAt: now
+                            }
+                        }
+                    );
+                }
+            }
+        }
+
         // Sync linked sale's returns entry & recalculate sale's lifetime grossProfit if cost recovery changed
         if (returnDoc.saleId && ObjectId.isValid(returnDoc.saleId)) {
             const sale = await salesCollection.findOne({ _id: new ObjectId(returnDoc.saleId) });
@@ -2579,6 +2608,7 @@ const deleteReturn = async (req, res) => {
     const {
         returnCollection,
         productCollection,
+        purchaseCollection,
         salesCollection
     } = getCollections();
 
@@ -2597,7 +2627,7 @@ const deleteReturn = async (req, res) => {
             return res.status(404).send({ success: false, message: 'Return record not found' });
         }
 
-        if (returnDoc.status === 'settled_with_supplier') {
+        if (returnDoc.status === 'settled_with_supplier' || (returnDoc.sourceType === 'purchase_warranty' && returnDoc.supplierResolution)) {
             return res.status(400).send({
                 success: false,
                 message: `Cannot delete return ${returnDoc.returnNo}: already settled with supplier.`
@@ -2606,6 +2636,7 @@ const deleteReturn = async (req, res) => {
 
         const wasRestocked = returnDoc.disposition === 'restocked' || returnDoc.status === 'restocked';
         const wasReplacement = returnDoc.customerAction === 'replace';
+        const isPurchaseWarranty = returnDoc.sourceType === 'purchase_warranty';
         const qty = Math.max(1, Number(returnDoc.quantity) || 1);
         const now = new Date();
 
@@ -2659,7 +2690,7 @@ const deleteReturn = async (req, res) => {
         // Pre-load and validate product inventory before deleting the return doc
         let product = null;
         let vIdx = -1;
-        if ((wasRestocked || wasReplacement) && returnDoc.productIdStr && ObjectId.isValid(returnDoc.productIdStr)) {
+        if ((wasRestocked || wasReplacement || isPurchaseWarranty) && returnDoc.productIdStr && ObjectId.isValid(returnDoc.productIdStr)) {
             product = await productCollection.findOne({ _id: new ObjectId(returnDoc.productIdStr) });
             if (product && Array.isArray(product.variants)) {
                 vIdx = findMatchingVariantIndex(product.variants, returnDoc);
@@ -2710,8 +2741,66 @@ const deleteReturn = async (req, res) => {
         }
 
         // Reverse product inventory mutations
-        if ((wasRestocked || wasReplacement) && product && vIdx !== -1) {
+        if ((wasRestocked || wasReplacement || isPurchaseWarranty) && product && vIdx !== -1) {
             let nextVariant = { ...product.variants[vIdx] };
+
+            if (isPurchaseWarranty) {
+                const restoreImeis = (Array.isArray(returnDoc.imeis) ? returnDoc.imeis : [])
+                    .map(normalizeImeiObj)
+                    .filter(Boolean);
+                const batches = Array.isArray(nextVariant.batches) ? nextVariant.batches.map((b) => ({ ...b })) : [];
+                let targetBatchIdx = -1;
+                if (returnDoc.batchId) {
+                    targetBatchIdx = batches.findIndex((b) => b.batchId === returnDoc.batchId);
+                }
+                if (targetBatchIdx === -1 && returnDoc.purchaseInvoiceNo) {
+                    const invKey = String(returnDoc.purchaseInvoiceNo).trim().toLowerCase();
+                    targetBatchIdx = batches.findIndex((b) => String(b.invoiceNo || '').trim().toLowerCase() === invKey);
+                }
+
+                if (targetBatchIdx !== -1) {
+                    const tb = batches[targetBatchIdx];
+                    tb.remainingQuantity = (Number(tb.remainingQuantity) || 0) + qty;
+                    tb.returnedQuantity = Math.max(0, (Number(tb.returnedQuantity) || 0) - qty);
+                    if (tb.remainingExtraCost !== undefined || tb.allocatedExtraCost !== undefined) {
+                        tb.remainingExtraCost = Math.round(
+                            (Number(tb.remainingExtraCost) || 0) + (Number(returnDoc.deductedExtraCost) || 0)
+                        );
+                    }
+                    if (restoreImeis.length > 0) {
+                        const existingBatchImeis = Array.isArray(tb.imeis) ? [...tb.imeis] : [];
+                        const seenB = new Set(existingBatchImeis.map(getImeiLowerKey).filter(Boolean));
+                        for (const im of restoreImeis) {
+                            const k = getImeiLowerKey(im);
+                            if (k && !seenB.has(k)) {
+                                seenB.add(k);
+                                existingBatchImeis.push(im);
+                            }
+                        }
+                        tb.imeis = existingBatchImeis;
+                    }
+                    tb.updatedAt = now;
+                    batches[targetBatchIdx] = tb;
+                }
+
+                const existingVarImeis = Array.isArray(nextVariant.imeis) ? [...nextVariant.imeis] : [];
+                const seenV = new Set(existingVarImeis.map(getImeiLowerKey).filter(Boolean));
+                for (const im of restoreImeis) {
+                    const k = getImeiLowerKey(im);
+                    if (k && !seenV.has(k)) {
+                        seenV.add(k);
+                        existingVarImeis.push(im);
+                    }
+                }
+
+                nextVariant = {
+                    ...nextVariant,
+                    quantity: Math.max(0, (Number(nextVariant.quantity) || 0) + qty),
+                    batches,
+                    imeis: existingVarImeis,
+                    updatedAt: now
+                };
+            }
 
             if (wasRestocked) {
                 // Move any overflow batch created by this return to the front so it is emptied first
@@ -2771,6 +2860,57 @@ const deleteReturn = async (req, res) => {
                     }
                 }
             );
+        }
+
+        // Reverse linked purchase tracking when undoing a pre-sale purchase_warranty claim
+        if (isPurchaseWarranty && returnDoc.purchaseId && ObjectId.isValid(returnDoc.purchaseId)) {
+            const purchase = await purchaseCollection.findOne({ _id: new ObjectId(returnDoc.purchaseId) });
+            if (purchase && Array.isArray(purchase.variants)) {
+                const returnedKeySet = new Set(
+                    (Array.isArray(returnDoc.imeis) ? returnDoc.imeis : [])
+                        .map(getImeiLowerKey)
+                        .filter(Boolean)
+                );
+                const tVarId = String(returnDoc.variantId || '').trim();
+                const tTitle = String(returnDoc.variantTitle || '').trim().toLowerCase();
+                const tBar = String(returnDoc.barcode || '').trim().toLowerCase();
+
+                const nextPurVars = purchase.variants.map((pv) => ({ ...pv }));
+                const pvIdx = nextPurVars.findIndex((pv) => {
+                    if (tVarId && String(pv.variantId || '').trim() === tVarId) return true;
+                    if (tBar && String(pv.barcode || '').trim().toLowerCase() === tBar) return true;
+                    if (tTitle && String(pv.title || '').trim().toLowerCase() === tTitle) return true;
+                    return nextPurVars.length === 1;
+                });
+
+                if (pvIdx !== -1) {
+                    const pv = nextPurVars[pvIdx];
+                    pv.returnedQuantity = Math.max(0, (Number(pv.returnedQuantity) || 0) - qty);
+                    if (Array.isArray(pv.returnedImeis) && returnedKeySet.size > 0) {
+                        pv.returnedImeis = pv.returnedImeis.filter((im) => {
+                            const k = getImeiLowerKey(im);
+                            return !k || !returnedKeySet.has(k);
+                        });
+                    }
+                }
+
+                const totalRetQty = nextPurVars.reduce((s, v) => s + (Number(v.returnedQuantity) || 0), 0);
+                const totalOrdQty = Number(purchase.totalQuantity) || nextPurVars.reduce((s, v) => s + (Number(v.quantity) || 0), 0);
+                const nextRetStatus = totalRetQty <= 0
+                    ? 'none'
+                    : (totalOrdQty > 0 && totalRetQty >= totalOrdQty ? 'full' : 'partial');
+
+                await purchaseCollection.updateOne(
+                    { _id: purchase._id },
+                    {
+                        $set: {
+                            variants: nextPurVars,
+                            returnStatus: nextRetStatus,
+                            updatedAt: now
+                        }
+                    }
+                );
+            }
         }
 
         // Reverse linked sale invoice fields & recompute profit

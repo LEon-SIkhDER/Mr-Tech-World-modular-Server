@@ -433,6 +433,27 @@ const getPurchaseById = async (req, res) => {
                 }
             },
             {
+                $lookup: {
+                    from: "returns",
+                    let: { purId: "$_id", purIdStr: { $toString: "$_id" } },
+                    pipeline: [
+                        {
+                            $match: {
+                                sourceType: "purchase_warranty",
+                                $expr: {
+                                    $or: [
+                                        { $eq: ["$purchaseId", "$$purId"] },
+                                        { $eq: ["$purchaseIdStr", "$$purIdStr"] }
+                                    ]
+                                }
+                            }
+                        },
+                        { $sort: { createdAt: -1 } }
+                    ],
+                    as: "warrantyClaims"
+                }
+            },
+            {
                 $addFields: {
                     supplierInfo: { $arrayElemAt: ["$supplierDetails", 0] },
                     productInfo: { $arrayElemAt: ["$productDetails", 0] },

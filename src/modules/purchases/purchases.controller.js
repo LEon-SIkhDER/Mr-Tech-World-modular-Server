@@ -891,7 +891,7 @@ const createPurchase = async (req, res) => {
         const [result, product] = await Promise.all([
             purchaseCollection.insertOne(data),
             productQuery ? productCollection.findOne(productQuery, {
-                projection: { variants: 1, productType: 1, hasImei: 1 }
+                projection: { variants: 1, productType: 1, hasImei: 1, warranty: 1 }
             }) : null
         ]);
 
@@ -900,6 +900,9 @@ const createPurchase = async (req, res) => {
             const existingVariants = Array.isArray(product.variants) ? product.variants : [];
             const updatedVariants = [...existingVariants];
             const isSimple = product.productType === "simple" || data.productType === "simple";
+            const purchaseWarranty = Math.max(0, Math.round(Number(data.warranty) || 0));
+            const existingProductWarranty = Math.max(0, Math.round(Number(product.warranty) || 0));
+            const replacementBatchWarranty = purchaseWarranty > 0 ? purchaseWarranty : existingProductWarranty;
 
             for (const incoming of purchasedVariants) {
                 const incomingTitle = (incoming.title || "").trim().toLowerCase();
@@ -929,6 +932,7 @@ const createPurchase = async (req, res) => {
                         allocatedExtraCost: repTotalExtra,
                         remainingExtraCost: repTotalExtra,
                         returnSendingExtraCost,
+                        warranty: replacementBatchWarranty,
                         receivedQuantity: repQty,
                         remainingQuantity: repQty,
                         imeis: incomingImeis.slice(0, repQty),
@@ -945,6 +949,7 @@ const createPurchase = async (req, res) => {
                         purchasePrice: incomingPrice,
                         allocatedExtraCost: newPurchaseExtra,
                         remainingExtraCost: newPurchaseExtra,
+                        warranty: purchaseWarranty,
                         receivedQuantity: newBuyQty,
                         remainingQuantity: newBuyQty,
                         imeis: incomingImeis.slice(repQty),
@@ -963,6 +968,7 @@ const createPurchase = async (req, res) => {
                         allocatedExtraCost: repTotalExtra,
                         remainingExtraCost: repTotalExtra,
                         returnSendingExtraCost,
+                        warranty: replacementBatchWarranty,
                         receivedQuantity: incomingQty,
                         remainingQuantity: incomingQty,
                         imeis: incomingImeis,
@@ -979,6 +985,7 @@ const createPurchase = async (req, res) => {
                         purchasePrice: incomingPrice,
                         allocatedExtraCost: incomingAllocatedExtra,
                         remainingExtraCost: incomingAllocatedExtra,
+                        warranty: purchaseWarranty,
                         receivedQuantity: incomingQty,
                         remainingQuantity: incomingQty,
                         imeis: incomingImeis,
@@ -1092,6 +1099,10 @@ const createPurchase = async (req, res) => {
             }
 
             const hasImeiUpdate = data.hasImei === true ? { hasImei: true } : {};
+            const hasExplicitWarranty = data.warranty !== undefined && data.warranty !== null && data.warranty !== "";
+            const warrantyUpdate = purchaseWarranty > 0
+                ? { warranty: purchaseWarranty }
+                : (hasExplicitWarranty && !anyTakeBackRequested ? { warranty: 0 } : {});
             const nextTotalStock = updatedVariants.reduce(
                 (sum, v) => sum + (Number(v.quantity) || 0),
                 0
@@ -1102,6 +1113,7 @@ const createPurchase = async (req, res) => {
                     variants: updatedVariants,
                     quantity: nextTotalStock,
                     ...hasImeiUpdate,
+                    ...warrantyUpdate,
                     updatedAt: new Date()
                 }
             });
@@ -1486,6 +1498,10 @@ const updatePurchase = async (req, res) => {
         }
         if (data.condition !== undefined) updatedFields.condition = data.condition;
         if (data.warranty !== undefined) updatedFields.warranty = Number(data.warranty) || 0;
+        const effectiveWarranty = data.warranty !== undefined
+            ? Math.max(0, Math.round(Number(data.warranty) || 0))
+            : Math.max(0, Math.round(Number(existingPurchase.warranty) || 0));
+        const shouldSyncWarrantyToProduct = data.warranty !== undefined || effectiveWarranty > 0;
         if (data.notes !== undefined) {
             updatedFields.notes = typeof data.notes === "string" ? data.notes.trim() : data.notes;
         }
@@ -1725,6 +1741,7 @@ const updatePurchase = async (req, res) => {
                             purchasePrice: Number(incoming.purchasePrice) || 0,
                             allocatedExtraCost: incomingAllocatedExtra,
                             remainingExtraCost: incomingQty > 0 ? incomingAllocatedExtra : 0,
+                            warranty: effectiveWarranty,
                             receivedQuantity: incomingQty,
                             remainingQuantity: incomingQty,
                             imeis: incoming.imeis,
@@ -1778,6 +1795,7 @@ const updatePurchase = async (req, res) => {
                                 variants: newProdVariants,
                                 quantity: calcTotalProductStock(newProdVariants),
                                 ...(effectiveHasImei ? { hasImei: true } : {}),
+                                ...(shouldSyncWarrantyToProduct ? { warranty: effectiveWarranty } : {}),
                                 updatedAt: new Date()
                             }
                         }
@@ -1886,6 +1904,7 @@ const updatePurchase = async (req, res) => {
                                     supplierType: effectiveSupplierType,
                                     purchasePrice: Number(incoming.purchasePrice) || 0,
                                     ...reconciledExtra,
+                                    warranty: effectiveWarranty,
                                     receivedQuantity: nextRecQty,
                                     remainingQuantity: nextRemQty,
                                     imeis: nextBatchImeis,
@@ -1923,6 +1942,7 @@ const updatePurchase = async (req, res) => {
                                     purchasePrice: Number(incoming.purchasePrice) || 0,
                                     allocatedExtraCost: incomingAllocatedExtra,
                                     remainingExtraCost: newQty > 0 ? incomingAllocatedExtra : 0,
+                                    warranty: effectiveWarranty,
                                     receivedQuantity: newQty,
                                     remainingQuantity: newQty,
                                     imeis: incoming.imeis,
@@ -1957,6 +1977,7 @@ const updatePurchase = async (req, res) => {
                                 purchasePrice: Number(incoming.purchasePrice) || 0,
                                 allocatedExtraCost: incomingAllocatedExtra,
                                 remainingExtraCost: newQty > 0 ? incomingAllocatedExtra : 0,
+                                warranty: effectiveWarranty,
                                 receivedQuantity: newQty,
                                 remainingQuantity: newQty,
                                 imeis: incoming.imeis,
@@ -2037,6 +2058,7 @@ const updatePurchase = async (req, res) => {
                                 variants: prodVariants,
                                 quantity: calcTotalProductStock(prodVariants),
                                 ...(effectiveHasImei ? { hasImei: true } : {}),
+                                ...(shouldSyncWarrantyToProduct ? { warranty: effectiveWarranty } : {}),
                                 updatedAt: new Date()
                             }
                         }

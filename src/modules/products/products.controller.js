@@ -207,7 +207,37 @@ const getProducts = async (req, res) => {
                 }
             },
             {
+                $lookup: {
+                    from: "purchases",
+                    let: { prodIdStr: { $toString: "$_id" }, prodObjId: "$_id" },
+                    pipeline: [
+                        {
+                            $match: {
+                                warranty: { $gt: 0 },
+                                $expr: {
+                                    $or: [
+                                        { $eq: ["$productId", "$$prodObjId"] },
+                                        { $eq: ["$productId", "$$prodIdStr"] }
+                                    ]
+                                }
+                            }
+                        },
+                        { $sort: { purchaseDate: -1, createdAt: -1 } },
+                        { $limit: 1 },
+                        { $project: { warranty: 1 } }
+                    ],
+                    as: "latestWarrantyPurchase"
+                }
+            },
+            {
                 $addFields: {
+                    warranty: {
+                        $cond: [
+                            { $in: [{ $type: "$warranty" }, ["missing", "null"]] },
+                            { $ifNull: [{ $arrayElemAt: ["$latestWarrantyPurchase.warranty", 0] }, 0] },
+                            "$warranty"
+                        ]
+                    },
                     categoryName: {
                         $ifNull: [{ $arrayElemAt: ["$categoryDoc.name", 0] }, "Uncategorized"]
                     },
@@ -374,6 +404,7 @@ const getProducts = async (req, res) => {
                 $project: {
                     categoryDoc: 0,
                     activeDamagedReturns: 0,
+                    latestWarrantyPurchase: 0,
                     validRetailPrices: 0,
                     validMrps: 0
                 }
@@ -570,7 +601,7 @@ const getProductNamesAndIds = async (req, res) => {
 };
 
 const scanProductBarcode = async (req, res) => {
-    const { productCollection, returnCollection } = getCollections();
+    const { productCollection, returnCollection, purchaseCollection } = getCollections();
 
     try {
         const { barcode } = req.params;
@@ -692,6 +723,68 @@ const scanProductBarcode = async (req, res) => {
             selectedImeis = [matchedVal];
         }
 
+        const batches = Array.isArray(variant.batches) ? variant.batches : [];
+        let matchedScanBatch = null;
+        if (selectedImeis.length > 0 && batches.length > 0) {
+            const scannedLower = String(selectedImeis[0] || "").trim().toLowerCase();
+            matchedScanBatch =
+                batches.find(
+                    (b) =>
+                        (Number(b?.remainingQuantity) || 0) > 0 &&
+                        Array.isArray(b.imeis) &&
+                        b.imeis.some((im) => {
+                            const im1 = typeof im === "object" && im !== null ? String(im.imei1 || im.imei || "").trim().toLowerCase() : String(im || "").trim().toLowerCase();
+                            const im2 = typeof im === "object" && im !== null ? String(im.imei2 || "").trim().toLowerCase() : "";
+                            return im1 === scannedLower || (im2 && im2 === scannedLower);
+                        })
+                ) ||
+                batches.find(
+                    (b) =>
+                        Array.isArray(b.imeis) &&
+                        b.imeis.some((im) => {
+                            const im1 = typeof im === "object" && im !== null ? String(im.imei1 || im.imei || "").trim().toLowerCase() : String(im || "").trim().toLowerCase();
+                            const im2 = typeof im === "object" && im !== null ? String(im.imei2 || "").trim().toLowerCase() : "";
+                            return im1 === scannedLower || (im2 && im2 === scannedLower);
+                        })
+                ) ||
+                null;
+        }
+        if (!matchedScanBatch && batches.length > 0) {
+            matchedScanBatch = batches.find((b) => (Number(b?.remainingQuantity) || 0) > 0) || batches[0];
+        }
+
+        let resolvedWarranty = 0;
+        if (matchedScanBatch && matchedScanBatch.warranty !== undefined && matchedScanBatch.warranty !== null) {
+            resolvedWarranty = Math.max(0, Math.round(Number(matchedScanBatch.warranty) || 0));
+        } else if (product.warranty !== undefined && product.warranty !== null) {
+            resolvedWarranty = Math.max(0, Math.round(Number(product.warranty) || 0));
+        } else {
+            const prodIdStr = product._id ? product._id.toString() : "";
+            const batchInv = matchedScanBatch?.invoiceNo ? String(matchedScanBatch.invoiceNo).trim() : "";
+            let warrantyPurchase = null;
+            if (batchInv) {
+                warrantyPurchase = await purchaseCollection.findOne(
+                    {
+                        invoiceNo: batchInv,
+                        $or: [{ productId: product._id }, ...(prodIdStr ? [{ productId: prodIdStr }] : [])]
+                    },
+                    { projection: { warranty: 1 } }
+                );
+            }
+            if (!warrantyPurchase) {
+                warrantyPurchase = await purchaseCollection.findOne(
+                    {
+                        warranty: { $gt: 0 },
+                        $or: [{ productId: product._id }, ...(prodIdStr ? [{ productId: prodIdStr }] : [])]
+                    },
+                    { sort: { purchaseDate: -1, createdAt: -1 }, projection: { warranty: 1 } }
+                );
+            }
+            if (warrantyPurchase && warrantyPurchase.warranty !== undefined && warrantyPurchase.warranty !== null) {
+                resolvedWarranty = Math.max(0, Math.round(Number(warrantyPurchase.warranty) || 0));
+            }
+        }
+
         const cartData = {
             itemKey,
             productId: product._id,
@@ -712,7 +805,7 @@ const scanProductBarcode = async (req, res) => {
             hasImei: Boolean(product.hasImei),
             availableImeis: Array.isArray(variant.imeis) ? variant.imeis : [],
             selectedImeis,
-            warranty: product.warranty || 0
+            warranty: resolvedWarranty
         };
 
         res.send(cartData);
@@ -723,7 +816,7 @@ const scanProductBarcode = async (req, res) => {
 };
 
 const getProductById = async (req, res) => {
-    const { productCollection, returnCollection } = getCollections();
+    const { productCollection, returnCollection, purchaseCollection } = getCollections();
 
     try {
         const { id } = req.params;
@@ -1085,6 +1178,7 @@ const getProductById = async (req, res) => {
                                                 receivedQuantity: "$$batch.receivedQuantity",
                                                 remainingQuantity: "$$batch.remainingQuantity",
                                                 totalCostValue: "$$batch.totalCostValue",
+                                                warranty: "$$batch.warranty",
                                                 purchaseDate: "$$batch.purchaseDate",
                                                 imeis: "$$batch.imeis"
                                             }
@@ -1254,17 +1348,54 @@ const getProductById = async (req, res) => {
             }
         ];
 
-        const [[result], productReturns] = await Promise.all([
+        const [[result], productReturns, productPurchases] = await Promise.all([
             productCollection.aggregate(pipeline).toArray(),
             returnCollection
                 .find({
                     $or: [{ productId: objectId }, { productIdStr: id }]
                 })
                 .sort({ createdAt: -1 })
+                .toArray(),
+            purchaseCollection
+                .find(
+                    { $or: [{ productId: objectId }, { productId: id }] },
+                    { projection: { invoiceNo: 1, warranty: 1, purchaseDate: 1, createdAt: 1 } }
+                )
+                .sort({ purchaseDate: -1, createdAt: -1 })
                 .toArray()
         ]);
         if (!result) {
             return res.status(404).send({ message: "Product not found" });
+        }
+
+        const purchaseWarrantyByInvoice = new Map();
+        let latestPositivePurchaseWarranty = 0;
+        for (const p of productPurchases) {
+            const w = Math.max(0, Math.round(Number(p?.warranty) || 0));
+            const invKey = String(p?.invoiceNo || "").trim().toLowerCase();
+            if (invKey && !purchaseWarrantyByInvoice.has(invKey)) {
+                purchaseWarrantyByInvoice.set(invKey, w);
+            }
+            if (latestPositivePurchaseWarranty === 0 && w > 0) {
+                latestPositivePurchaseWarranty = w;
+            }
+        }
+
+        if (Array.isArray(result.allBatches)) {
+            result.allBatches = result.allBatches.map((b) => {
+                if (b.warranty !== undefined && b.warranty !== null) return b;
+                const invKey = String(b?.invoiceNo || "").trim().toLowerCase();
+                const fallbackW = invKey && purchaseWarrantyByInvoice.has(invKey)
+                    ? purchaseWarrantyByInvoice.get(invKey)
+                    : 0;
+                return { ...b, warranty: fallbackW };
+            });
+        }
+
+        if (result.warranty === undefined || result.warranty === null) {
+            result.warranty = latestPositivePurchaseWarranty;
+        } else {
+            result.warranty = Math.max(0, Math.round(Number(result.warranty) || 0));
         }
 
         // Compute return & damage summary + IMEI/Barcode-level tracking statuses

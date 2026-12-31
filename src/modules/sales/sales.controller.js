@@ -1070,6 +1070,7 @@ const createSale = async (req, res) => {
                 let matchedBatchSupplierId = null;
                 let matchedBatchSupplierName = '';
                 let matchedBatchInvoiceNo = '';
+                let matchedBatchWarranty = null;
 
                 product.variants = product.variants.map((variant) => {
                     const soldVariantId = String(soldItem.variantId || '').trim();
@@ -1133,6 +1134,9 @@ const createSale = async (req, res) => {
                                 matchedBatchSupplierName = batch.supplierName || '';
                                 matchedBatchInvoiceNo = batch.invoiceNo || '';
                             }
+                            if (step.deducted > 0 && matchedBatchWarranty === null && batch.warranty !== undefined && batch.warranty !== null) {
+                                matchedBatchWarranty = Math.max(0, Math.round(Number(batch.warranty) || 0));
+                            }
                             qtyToDeduct -= step.deducted;
                             deductedQty += step.deducted;
                             deductedBaseCost += step.baseCost;
@@ -1160,6 +1164,9 @@ const createSale = async (req, res) => {
                                     matchedBatchSupplierId = batch.supplierId || null;
                                     matchedBatchSupplierName = batch.supplierName || '';
                                     matchedBatchInvoiceNo = batch.invoiceNo || '';
+                                }
+                                if (step.deducted > 0 && matchedBatchWarranty === null && batch.warranty !== undefined && batch.warranty !== null) {
+                                    matchedBatchWarranty = Math.max(0, Math.round(Number(batch.warranty) || 0));
                                 }
                                 qtyToDeduct -= step.deducted;
                                 deductedQty += step.deducted;
@@ -1225,6 +1232,31 @@ const createSale = async (req, res) => {
                 if (matchedBatchSupplierId) soldItem.supplierId = matchedBatchSupplierId;
                 if (matchedBatchSupplierName) soldItem.supplierName = matchedBatchSupplierName;
                 if (matchedBatchInvoiceNo) soldItem.purchaseInvoiceNo = matchedBatchInvoiceNo;
+
+                let resolvedWarranty = 0;
+                if (matchedBatchWarranty !== null) {
+                    resolvedWarranty = matchedBatchWarranty;
+                } else if (matchedBatchInvoiceNo) {
+                    const matchedPurchase = await purchaseCollection.findOne(
+                        {
+                            invoiceNo: matchedBatchInvoiceNo,
+                            $or: [{ productId: product._id }, { productId: product._id.toString() }]
+                        },
+                        { projection: { warranty: 1 } }
+                    );
+                    if (matchedPurchase && matchedPurchase.warranty !== undefined && matchedPurchase.warranty !== null) {
+                        resolvedWarranty = Math.max(0, Math.round(Number(matchedPurchase.warranty) || 0));
+                    } else if (product.warranty !== undefined && product.warranty !== null) {
+                        resolvedWarranty = Math.max(0, Math.round(Number(product.warranty) || 0));
+                    } else {
+                        resolvedWarranty = Math.max(0, Math.round(Number(soldItem.warranty) || 0));
+                    }
+                } else if (product.warranty !== undefined && product.warranty !== null) {
+                    resolvedWarranty = Math.max(0, Math.round(Number(product.warranty) || 0));
+                } else {
+                    resolvedWarranty = Math.max(0, Math.round(Number(soldItem.warranty) || 0));
+                }
+                soldItem.warranty = Math.max(0, Math.round(resolvedWarranty));
             }
 
             const bulkOperations = [];

@@ -1522,7 +1522,7 @@ const createExchange = async (req, res) => {
             const targetProdId = new ObjectId(data.targetProduct.productId);
             preloadedStoreProduct = await productCollection.findOne(
                 { _id: targetProdId },
-                { projection: { variants: 1, hasImei: 1, status: 1, name: 1, image: 1, images: 1, mrp: 1, retailPrice: 1, isExchange: 1, exchangeNo: 1 } }
+                { projection: { variants: 1, hasImei: 1, status: 1, name: 1, image: 1, images: 1, mrp: 1, retailPrice: 1, isExchange: 1, exchangeNo: 1, warranty: 1 } }
             );
 
             if (!preloadedStoreProduct || !Array.isArray(preloadedStoreProduct.variants)) {
@@ -1851,6 +1851,8 @@ const createExchange = async (req, res) => {
                 let soldBaseCost = 0;
                 let soldExtraCost = 0;
                 let soldBatchCost = null;
+                let soldBatchWarranty = null;
+                let soldBatchInvoiceNo = "";
                 const updatedVariants = storeProduct.variants.map((v, vIdx) => {
                     if (vIdx !== matchedTargetVariantIndex) return v;
 
@@ -1889,6 +1891,12 @@ const createExchange = async (req, res) => {
                                     soldBatchCost = getBatchFallbackUnitCost(batch) || fallbackVariantCost;
                                     soldExtraCost = Math.max(0, soldBatchCost - soldBaseCost);
                                 }
+                                if (soldBatchWarranty === null && batch.warranty !== undefined && batch.warranty !== null) {
+                                    soldBatchWarranty = Math.max(0, Math.round(Number(batch.warranty) || 0));
+                                }
+                                if (!soldBatchInvoiceNo && batch.invoiceNo) {
+                                    soldBatchInvoiceNo = batch.invoiceNo;
+                                }
                                 return {
                                     ...batch,
                                     remainingQuantity: step.nextRemainingQuantity,
@@ -1910,6 +1918,12 @@ const createExchange = async (req, res) => {
                                 soldBaseCost = step.baseCost;
                                 soldExtraCost = step.extraCost;
                                 soldBatchCost = step.totalCost;
+                                if (soldBatchWarranty === null && batch.warranty !== undefined && batch.warranty !== null) {
+                                    soldBatchWarranty = Math.max(0, Math.round(Number(batch.warranty) || 0));
+                                }
+                                if (!soldBatchInvoiceNo && batch.invoiceNo) {
+                                    soldBatchInvoiceNo = batch.invoiceNo;
+                                }
                                 return {
                                     ...batch,
                                     remainingQuantity: step.nextRemainingQuantity,
@@ -1933,6 +1947,12 @@ const createExchange = async (req, res) => {
                             soldBaseCost = step.baseCost;
                             soldExtraCost = step.extraCost;
                             soldBatchCost = step.totalCost;
+                            if (soldBatchWarranty === null && batch.warranty !== undefined && batch.warranty !== null) {
+                                soldBatchWarranty = Math.max(0, Math.round(Number(batch.warranty) || 0));
+                            }
+                            if (!soldBatchInvoiceNo && batch.invoiceNo) {
+                                soldBatchInvoiceNo = batch.invoiceNo;
+                            }
 
                             if (Array.isArray(batch.imeis) && batch.imeis.length > 0 && !soldImei) {
                                 soldImei = batch.imeis[0];
@@ -1995,6 +2015,38 @@ const createExchange = async (req, res) => {
                 const repairAddon = Math.round(await resolveExchangeRepairAddon(purchaseCollection, storeProduct));
                 const totalItemExtraCost = Math.round(soldExtraCost + repairAddon);
                 const resolvedUnitCost = Math.round((Number(soldBatchCost) || 0) + repairAddon);
+
+                let resolvedTargetWarranty = 0;
+                if (soldBatchWarranty !== null) {
+                    resolvedTargetWarranty = soldBatchWarranty;
+                } else if (soldBatchInvoiceNo) {
+                    const matchedPur = await purchaseCollection.findOne(
+                        {
+                            invoiceNo: soldBatchInvoiceNo,
+                            $or: [{ productId: targetProdId }, { productId: targetProdId.toString() }]
+                        },
+                        { projection: { warranty: 1 } }
+                    );
+                    if (matchedPur && matchedPur.warranty !== undefined && matchedPur.warranty !== null) {
+                        resolvedTargetWarranty = Math.max(0, Math.round(Number(matchedPur.warranty) || 0));
+                    } else if (storeProduct.warranty !== undefined && storeProduct.warranty !== null) {
+                        resolvedTargetWarranty = Math.max(0, Math.round(Number(storeProduct.warranty) || 0));
+                    }
+                } else if (storeProduct.warranty !== undefined && storeProduct.warranty !== null) {
+                    resolvedTargetWarranty = Math.max(0, Math.round(Number(storeProduct.warranty) || 0));
+                } else {
+                    const fallbackPur = await purchaseCollection.findOne(
+                        {
+                            warranty: { $gt: 0 },
+                            $or: [{ productId: targetProdId }, { productId: targetProdId.toString() }]
+                        },
+                        { sort: { purchaseDate: -1, createdAt: -1 }, projection: { warranty: 1 } }
+                    );
+                    if (fallbackPur && Number(fallbackPur.warranty) > 0) {
+                        resolvedTargetWarranty = Math.max(0, Math.round(Number(fallbackPur.warranty) || 0));
+                    }
+                }
+
                 const saleDoc = {
                     invoiceNo: saleInvoiceNo,
                     isExchange: true,
@@ -2029,7 +2081,7 @@ const createExchange = async (req, res) => {
                             totalCost: resolvedUnitCost,
                             quantity: 1,
                             total: storePrice,
-                            warranty: 12,
+                            warranty: resolvedTargetWarranty,
                             hasImei: Boolean(soldImei),
                             imeis: soldImei ? [soldImei] : [],
                             returnedQuantity: 0,
@@ -2813,7 +2865,7 @@ const fullUpdateExchange = async (req, res) => {
             targetProdId = new ObjectId(nextProdIdStr);
             preloadedStoreProduct = await productCollection.findOne(
                 { _id: targetProdId },
-                { projection: { variants: 1, hasImei: 1, status: 1, name: 1, image: 1, images: 1, mrp: 1, retailPrice: 1, isExchange: 1, exchangeNo: 1 } }
+                { projection: { variants: 1, hasImei: 1, status: 1, name: 1, image: 1, images: 1, mrp: 1, retailPrice: 1, isExchange: 1, exchangeNo: 1, warranty: 1 } }
             );
 
             if (!preloadedStoreProduct || !Array.isArray(preloadedStoreProduct.variants)) {
@@ -3019,6 +3071,9 @@ const fullUpdateExchange = async (req, res) => {
         let soldBaseCost = 0;
         let soldExtraCost = 0;
         let soldBatchCost = null;
+        let soldBatchWarranty = null;
+        let soldBatchInvoiceNo = "";
+        let resolvedStoreProductForWarranty = isSameStoreUnit ? sameStoreProduct : null;
         if (isSameStoreUnit) {
             const prevSavedCost = Number(prevItem?.totalCost ?? prevItem?.costPrice);
             if (Number.isFinite(prevSavedCost) && prevSavedCost > 0) {
@@ -3047,6 +3102,7 @@ const fullUpdateExchange = async (req, res) => {
 
             if (nextHasTarget && targetProdId && matchedTargetVariantIndex !== -1) {
                 const storeProduct = await productCollection.findOne({ _id: targetProdId });
+                resolvedStoreProductForWarranty = storeProduct;
                 const updatedVariants = storeProduct.variants.map((v, vIdx) => {
                     if (vIdx !== matchedTargetVariantIndex) return v;
 
@@ -3084,6 +3140,12 @@ const fullUpdateExchange = async (req, res) => {
                                     soldBatchCost = getBatchFallbackUnitCost(batch) || fallbackVariantCost;
                                     soldExtraCost = Math.max(0, soldBatchCost - soldBaseCost);
                                 }
+                                if (soldBatchWarranty === null && batch.warranty !== undefined && batch.warranty !== null) {
+                                    soldBatchWarranty = Math.max(0, Math.round(Number(batch.warranty) || 0));
+                                }
+                                if (!soldBatchInvoiceNo && batch.invoiceNo) {
+                                    soldBatchInvoiceNo = batch.invoiceNo;
+                                }
                                 return {
                                     ...batch,
                                     remainingQuantity: step.nextRemainingQuantity,
@@ -3104,6 +3166,12 @@ const fullUpdateExchange = async (req, res) => {
                                 soldBaseCost = step.baseCost;
                                 soldExtraCost = step.extraCost;
                                 soldBatchCost = step.totalCost;
+                                if (soldBatchWarranty === null && batch.warranty !== undefined && batch.warranty !== null) {
+                                    soldBatchWarranty = Math.max(0, Math.round(Number(batch.warranty) || 0));
+                                }
+                                if (!soldBatchInvoiceNo && batch.invoiceNo) {
+                                    soldBatchInvoiceNo = batch.invoiceNo;
+                                }
                                 return {
                                     ...batch,
                                     remainingQuantity: step.nextRemainingQuantity,
@@ -3125,6 +3193,12 @@ const fullUpdateExchange = async (req, res) => {
                             soldBaseCost = step.baseCost;
                             soldExtraCost = step.extraCost;
                             soldBatchCost = step.totalCost;
+                            if (soldBatchWarranty === null && batch.warranty !== undefined && batch.warranty !== null) {
+                                soldBatchWarranty = Math.max(0, Math.round(Number(batch.warranty) || 0));
+                            }
+                            if (!soldBatchInvoiceNo && batch.invoiceNo) {
+                                soldBatchInvoiceNo = batch.invoiceNo;
+                            }
                             if (Array.isArray(batch.imeis) && batch.imeis.length > 0 && !soldImei) {
                                 soldImei = batch.imeis[0];
                                 return {
@@ -3496,6 +3570,39 @@ const fullUpdateExchange = async (req, res) => {
 
         if (nextHasTarget && !isBuybackOnly && normalizedTargetProduct) {
             const resolvedUnitCost = Math.round(Number(soldBatchCost) || 0);
+            let resolvedTargetWarranty = 0;
+            if (isSameStoreUnit && linkedSale?.items?.[0]?.warranty !== undefined && linkedSale?.items?.[0]?.warranty !== null) {
+                resolvedTargetWarranty = Math.max(0, Math.round(Number(linkedSale.items[0].warranty) || 0));
+            } else if (soldBatchWarranty !== null) {
+                resolvedTargetWarranty = soldBatchWarranty;
+            } else if (soldBatchInvoiceNo) {
+                const matchedPur = await purchaseCollection.findOne(
+                    {
+                        invoiceNo: soldBatchInvoiceNo,
+                        $or: [{ productId: targetProdId }, { productId: nextProdIdStr }]
+                    },
+                    { projection: { warranty: 1 } }
+                );
+                if (matchedPur && matchedPur.warranty !== undefined && matchedPur.warranty !== null) {
+                    resolvedTargetWarranty = Math.max(0, Math.round(Number(matchedPur.warranty) || 0));
+                } else if (resolvedStoreProductForWarranty?.warranty !== undefined && resolvedStoreProductForWarranty?.warranty !== null) {
+                    resolvedTargetWarranty = Math.max(0, Math.round(Number(resolvedStoreProductForWarranty.warranty) || 0));
+                }
+            } else if (resolvedStoreProductForWarranty?.warranty !== undefined && resolvedStoreProductForWarranty?.warranty !== null) {
+                resolvedTargetWarranty = Math.max(0, Math.round(Number(resolvedStoreProductForWarranty.warranty) || 0));
+            } else if (targetProdId) {
+                const fallbackPur = await purchaseCollection.findOne(
+                    {
+                        warranty: { $gt: 0 },
+                        $or: [{ productId: targetProdId }, { productId: nextProdIdStr }]
+                    },
+                    { sort: { purchaseDate: -1, createdAt: -1 }, projection: { warranty: 1 } }
+                );
+                if (fallbackPur && Number(fallbackPur.warranty) > 0) {
+                    resolvedTargetWarranty = Math.max(0, Math.round(Number(fallbackPur.warranty) || 0));
+                }
+            }
+
             const saleItemPayload = {
                 productId: ObjectId.isValid(nextProdIdStr) ? new ObjectId(nextProdIdStr) : nextProdIdStr,
                 variantId: nextVarId,
@@ -3515,7 +3622,7 @@ const fullUpdateExchange = async (req, res) => {
                 totalCost: resolvedUnitCost,
                 quantity: 1,
                 total: storePrice,
-                warranty: linkedSale?.items?.[0]?.warranty ?? 12,
+                warranty: resolvedTargetWarranty,
                 hasImei: Boolean(soldImei),
                 imeis: soldImei ? [soldImei] : [],
                 returnedQuantity: linkedSale?.items?.[0]?.returnedQuantity ?? 0,

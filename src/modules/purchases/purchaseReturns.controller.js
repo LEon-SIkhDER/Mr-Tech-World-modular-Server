@@ -805,8 +805,14 @@ const createPurchaseReturn = async (req, res) => {
             );
 
             const batchDeduct = deductBatchCost(prodBatch, returnQty);
+            // Warranty claim carries the unit's extra-cost share on the claim doc (expensed/restored on settle/undo).
+            // Immediate return keeps legacy behavior: the extra pool stays on the batch for remaining units' COGS.
+            const carriesExtraOnClaim = returnMode === 'warranty_claim';
             prodBatch.remainingQuantity = batchDeduct.nextRemainingQuantity;
-            if (prodBatch.remainingExtraCost !== undefined || prodBatch.allocatedExtraCost !== undefined) {
+            if (
+                carriesExtraOnClaim &&
+                (prodBatch.remainingExtraCost !== undefined || prodBatch.allocatedExtraCost !== undefined)
+            ) {
                 prodBatch.remainingExtraCost = batchDeduct.nextRemainingExtraCost;
             }
             if (prodBatch.remainingQuantity === 0 && (Number(prodBatch.remainingExtraCost) || 0) > 0) {
@@ -853,7 +859,7 @@ const createPurchaseReturn = async (req, res) => {
             mutatedPurchaseIds.add(purchaseIdStr);
             mutatedProductIds.add(productIdStr);
 
-            const effectiveUnitCost = returnQty > 0 && batchDeduct.totalCost > 0
+            const effectiveUnitCost = carriesExtraOnClaim && returnQty > 0 && batchDeduct.totalCost > 0
                 ? Math.round(batchDeduct.totalCost / returnQty)
                 : Math.round(unitCost);
 
@@ -879,7 +885,7 @@ const createPurchaseReturn = async (req, res) => {
                 imeis: canonicalImeis,
                 unitCost,
                 effectiveUnitCost,
-                deductedExtraCost: batchDeduct.extraCost,
+                deductedExtraCost: carriesExtraOnClaim ? batchDeduct.extraCost : 0,
                 returnAmount
             });
         }

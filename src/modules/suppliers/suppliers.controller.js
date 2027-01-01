@@ -6,6 +6,11 @@ const { normalizePaidBy } = require('../supplierPayments/supplierPayments.contro
 
 const roundMoney = (v) => Math.round((Number(v) || 0) * 100) / 100;
 
+const normalizeSupplierName = (raw) => String(raw || '').trim().replace(/\s+/g, ' ');
+const escapeRegex = (str) => String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const buildExactNameRegex = (cleanName) =>
+    new RegExp(`^\\s*${cleanName.split(' ').map(escapeRegex).join('\\s+')}\\s*$`, 'i');
+
 const ALLOWED_SUPPLIER_PAYMENT_METHODS = [
     "Cash",
     "Bank Transfer",
@@ -356,12 +361,50 @@ const createSupplier = async (req, res) => {
     const { supplierCollection } = getCollections();
 
     try {
-        const data = req.body;
-        data.createdAt = new Date();
-        data.updatedAt = new Date();
+        const body = req.body || {};
+        const cleanName = normalizeSupplierName(body.name);
+        if (!cleanName) {
+            return res.status(400).send({ message: "Supplier name is required" });
+        }
+        const trimmedPhone = String(body.phone || "").trim();
+        if (!trimmedPhone) {
+            return res.status(400).send({ message: "Phone number is required" });
+        }
+
+        const nameLower = cleanName.toLowerCase();
+        const exactNameRegex = buildExactNameRegex(cleanName);
+        const existing = await supplierCollection.findOne({
+            $or: [{ nameLower }, { name: exactNameRegex }]
+        });
+        if (existing) {
+            return res.status(409).send({
+                success: false,
+                message: `Supplier "${existing.name}" already exists`
+            });
+        }
+
+        const now = new Date();
+        const data = {
+            ...body,
+            name: cleanName,
+            nameLower,
+            phone: trimmedPhone,
+            contactPerson: String(body.contactPerson || "").trim(),
+            address: String(body.address || "").trim(),
+            email: String(body.email || "").trim(),
+            notes: String(body.notes || "").trim(),
+            createdAt: now,
+            updatedAt: now
+        };
         const result = await supplierCollection.insertOne(data);
         res.send(result);
     } catch (err) {
+        if (err?.code === 11000) {
+            return res.status(409).send({
+                success: false,
+                message: "A supplier with this name already exists"
+            });
+        }
         console.error("Error creating supplier:", err);
         res.status(500).send({ message: "Failed to create supplier" });
     }
@@ -375,25 +418,40 @@ const updateSupplier = async (req, res) => {
         if (!ObjectId.isValid(id)) {
             return res.status(400).send({ message: "Invalid supplier ID format" });
         }
-        const data = req.body;
-        if (!data.name || !data.name.trim()) {
+        const data = req.body || {};
+        const trimmedName = normalizeSupplierName(data.name);
+        if (!trimmedName) {
             return res.status(400).send({ message: "Supplier name is required" });
         }
-        if (!data.phone || !data.phone.trim()) {
+        if (!data.phone || !String(data.phone).trim()) {
             return res.status(400).send({ message: "Phone number is required" });
         }
 
-        const existingSupplier = await supplierCollection.findOne({ _id: new ObjectId(id) });
+        const objId = new ObjectId(id);
+        const existingSupplier = await supplierCollection.findOne({ _id: objId });
         if (!existingSupplier) {
             return res.status(404).send({ message: "Supplier not found" });
         }
 
-        const trimmedName = data.name.trim();
-        const query = { _id: new ObjectId(id) };
+        const nextNameLower = trimmedName.toLowerCase();
+        const exactNameRegex = buildExactNameRegex(trimmedName);
+        const conflict = await supplierCollection.findOne({
+            _id: { $ne: objId },
+            $or: [{ nameLower: nextNameLower }, { name: exactNameRegex }]
+        });
+        if (conflict) {
+            return res.status(409).send({
+                success: false,
+                message: `Another supplier named "${conflict.name}" already exists`
+            });
+        }
+
+        const query = { _id: objId };
         const updateDoc = {
             $set: {
                 name: trimmedName,
-                phone: data.phone.trim(),
+                nameLower: nextNameLower,
+                phone: String(data.phone).trim(),
                 contactPerson: (data.contactPerson || "").trim(),
                 address: (data.address || "").trim(),
                 email: (data.email || "").trim(),
@@ -407,11 +465,11 @@ const updateSupplier = async (req, res) => {
         if (existingSupplier.name && existingSupplier.name !== trimmedName) {
             await Promise.all([
                 purchaseCollection.updateMany(
-                    { $or: [{ supplierId: id }, { supplierId: new ObjectId(id) }, { supplier: existingSupplier.name }] },
+                    { $or: [{ supplierId: id }, { supplierId: objId }, { supplier: existingSupplier.name }] },
                     { $set: { supplier: trimmedName, supplierName: trimmedName } }
                 ).catch(err => console.error("Error syncing purchase supplier references:", err)),
                 supplierPaymentCollection.updateMany(
-                    { $or: [{ supplierId: id }, { supplierId: new ObjectId(id) }, { supplierName: existingSupplier.name }] },
+                    { $or: [{ supplierId: id }, { supplierId: objId }, { supplierName: existingSupplier.name }] },
                     { $set: { supplierName: trimmedName } }
                 ).catch(err => console.error("Error syncing supplier payment references:", err))
             ]);
@@ -419,6 +477,12 @@ const updateSupplier = async (req, res) => {
 
         res.send(result);
     } catch (err) {
+        if (err?.code === 11000) {
+            return res.status(409).send({
+                success: false,
+                message: "A supplier with this name already exists"
+            });
+        }
         console.error("Error updating supplier:", err);
         res.status(500).send({ message: "Failed to update supplier" });
     }

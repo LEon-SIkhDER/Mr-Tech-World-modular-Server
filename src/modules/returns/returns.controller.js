@@ -2634,6 +2634,21 @@ const deleteReturn = async (req, res) => {
             });
         }
 
+        // Block undo once some units were already taken back via New Purchase (partial supplier replacement);
+        // reversing the full quantity would double-count stock and orphan the take-back purchase credit.
+        const hasPartialTakeBack =
+            (Array.isArray(returnDoc.partialResolutions) && returnDoc.partialResolutions.length > 0) ||
+            (returnDoc.status === 'sent_to_supplier' &&
+                returnDoc.pendingQuantity !== undefined &&
+                returnDoc.pendingQuantity !== null &&
+                Number(returnDoc.pendingQuantity) < Math.max(1, Number(returnDoc.quantity) || 1));
+        if (hasPartialTakeBack) {
+            return res.status(400).send({
+                success: false,
+                message: `Cannot delete return ${returnDoc.returnNo}: some unit(s) were already taken back from the supplier via a purchase. Settle the remaining unit(s) instead.`
+            });
+        }
+
         const wasRestocked = returnDoc.disposition === 'restocked' || returnDoc.status === 'restocked';
         const wasReplacement = returnDoc.customerAction === 'replace';
         const isPurchaseWarranty = returnDoc.sourceType === 'purchase_warranty';

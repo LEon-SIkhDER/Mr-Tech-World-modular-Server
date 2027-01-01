@@ -47,6 +47,7 @@ function ensureIndexes({
     categoryCollection.createIndex({ createdAt: -1 }).catch(() => { });
 
     // Supplier & Purchase indexes for fast relational lookup, purchase linking, and sort
+    supplierCollection.createIndex({ nameLower: 1 }, { unique: true, sparse: true }).catch(err => console.error("Error creating suppliers nameLower index:", err));
     supplierCollection.createIndex({ createdAt: -1 }).catch(() => { });
     supplierCollection.createIndex({ name: 1 }).catch(() => { });
     if (supplierPaymentCollection) {
